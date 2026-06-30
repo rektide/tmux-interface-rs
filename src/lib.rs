@@ -493,6 +493,7 @@
 // ```
 
 pub mod commands;
+#[cfg(feature = "control_mode")]
 pub mod control_mode;
 pub mod copy_mode;
 pub mod error;
@@ -504,6 +505,7 @@ pub mod target;
 pub mod variables;
 
 pub use commands::*;
+#[cfg(feature = "control_mode")]
 pub use control_mode::*;
 pub use error::Error;
 pub use formats::*;

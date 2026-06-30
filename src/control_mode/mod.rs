@@ -1,15 +1,39 @@
-//! The [`control_mode`][`crate::control_mode`] module contains functions for working in
-//! control mode of tmux
+//! Control mode (`tmux -C`): a line-oriented protocol where tmux emits
+//! `%`-prefixed notifications and wraps command output in `%begin..%end`
+//! blocks.
+//!
+//! # Model
+//!
+//! Combined framing + parse in one pass — there is no generic `Frame`
+//! intermediate. Each line is dispatched by its leading token straight to its
+//! one interested consumer:
+//!
+//! - **Notifications** (`%window-renamed`, `%session-changed`, …) and **pane
+//!   output** (`%output`) are *unsolicited*: they go to a [`Handler`]
+//!   (`on_notification` / `on_output`) when the [`Interest`] mask selects them.
+//! - **Blocks** (`%begin..%end`) are *replies* to commands you executed: their
+//!   body lines stream straight into the in-flight [`Command`]'s parser, and
+//!   the typed reply is returned to the caller. Blocks are never surfaced as
+//!   events — hence there is no `on_block`.
+//!
+//! [`Handler`]: crate::control_mode::command::Handler
+//! [`Interest`]: crate::control_mode::command::Interest
+//! [`Command`]: crate::control_mode::command::Command
 //!
 //! # See Also
 //! * [Tmux Manual -> Control Mode](https://man7.org/linux/man-pages/man1/tmux.1.html#CONTROL_MODE)
+//! * [tmux wiki -> Control Mode](https://github.com/tmux/tmux/wiki/Control-Mode)
 //!
+pub mod command;
 pub mod constants;
-#[cfg(feature = "tmux_1_8")]
-pub mod control_mode;
+pub mod notification;
+pub mod output;
+pub mod parser;
 
-pub mod control_mode_ctl;
+pub use command::*;
+pub use notification::*;
+pub use output::*;
+pub use parser::*;
 
 #[cfg(test)]
-#[cfg(feature = "tmux_1_8")]
-pub mod control_mode_tests;
+mod tests;

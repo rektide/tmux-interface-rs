@@ -88,10 +88,19 @@ tmux_stable = ["tmux_3_6"]
 # use alias instead of full tmux command name (e.g. `list-sessions` -> `ls`)
 cmd_alias = []
 
+# control mode (`tmux -C`) support: parser, command/reply model, and the
+# notification/output handler traits. Off => the control_mode module is not
+# compiled and bitflags is not pulled in. Non-control (CLI command builder)
+# use is unaffected either way.
+control_mode = ["dep:bitflags"]
+
 # enable following default features for the library by default:
 #  * use latest tmux stable version
 #  * use command alias, instead of full command name
-default = ["tmux_stable", "cmd_alias"]
+#  * build control mode support
+default = ["tmux_stable", "cmd_alias", "control_mode"]
 
 
 [dependencies]
+# control-mode interest mask (NotificationSet). Only required by control mode.
+bitflags = { version = "2", optional = true }
