@@ -29,11 +29,13 @@ pub mod constants;
 pub mod notification;
 pub mod output;
 pub mod parser;
+pub mod session;
 
 pub use command::*;
 pub use notification::*;
 pub use output::*;
 pub use parser::*;
+pub use session::*;
 
 #[cfg(test)]
 mod tests;

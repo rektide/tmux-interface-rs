@@ -41,6 +41,17 @@ impl Parser {
         self.inflight = Some(sink);
     }
 
+    /// Whether no command is currently awaiting its block. The transport uses
+    /// this to avoid overwriting an in-flight slot before its block completes.
+    pub fn inflight_free(&self) -> bool {
+        self.inflight.is_none()
+    }
+
+    /// Drop an in-flight command without its block (used on transport errors).
+    pub fn clear_inflight(&mut self) {
+        self.inflight = None;
+    }
+
     /// Retrieve the reply of a finished block (if any). The sink is consumed.
     pub fn take_reply(
         &mut self,

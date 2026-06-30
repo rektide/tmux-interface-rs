@@ -265,3 +265,61 @@ fn raw_command_collects_body_lines() {
         vec!["0: main (1 wins)".to_string(), "1: other (2 wins)".to_string()]
     );
 }
+
+// --- live session (requires tmux; run with --ignored) -------------------
+
+#[cfg(feature = "control_mode")]
+fn tmux_available() -> bool {
+    std::process::Command::new("tmux")
+        .arg("-V")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[test]
+#[ignore = "requires a live tmux server"]
+#[cfg(feature = "control_mode")]
+fn control_session_executes_command() {
+    use std::process::{Command as StdCommand, Stdio};
+
+    use super::command::{Interest, NoopHandler};
+    use super::session::ControlSession;
+
+    if !tmux_available() {
+        eprintln!("skipping: tmux not installed");
+        return;
+    }
+
+    let sock = format!("tic-cm-{}", std::process::id());
+    let session = format!("s{}", std::process::id());
+    let created = StdCommand::new("tmux")
+        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .status()
+        .unwrap()
+        .success();
+    assert!(created, "creating detached session");
+
+    let child = StdCommand::new("tmux")
+        .args(["-L", &sock, "-C", "attach-session", "-t", &session])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
+    let reply: Vec<String> = cs
+        .execute(RawCommand::new("display-message -p '#{session_id}'"))
+        .unwrap();
+    drop(cs);
+    let _ = StdCommand::new("tmux")
+        .args(["-L", &sock, "kill-server"])
+        .status();
+
+    assert!(!reply.is_empty(), "display-message should produce a body line");
+    assert!(
+        reply[0].starts_with('$'),
+        "session id should start with '$': {reply:?}"
+    );
+}
