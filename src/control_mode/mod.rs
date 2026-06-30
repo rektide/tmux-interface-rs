@@ -30,12 +30,17 @@ pub mod notification;
 pub mod output;
 pub mod parser;
 pub mod session;
+pub mod typed;
 
 pub use command::*;
 pub use notification::*;
 pub use output::*;
 pub use parser::*;
 pub use session::*;
+// NOTE: `typed` is intentionally NOT re-exported here. Its Pane/Session/
+// ListPanes/ListSessions would collide at the crate root with the existing
+// variables:: Pane/Session and commands:: ListPanes/ListSessions. Access typed
+// commands as `tmux_interface::control_mode::typed::{ListPanes, Pane, ...}`.
 
 #[cfg(test)]
 mod tests;

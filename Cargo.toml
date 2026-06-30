@@ -90,9 +90,9 @@ cmd_alias = []
 
 # control mode (`tmux -C`) support: parser, command/reply model, and the
 # notification/output handler traits. Off => the control_mode module is not
-# compiled and bitflags is not pulled in. Non-control (CLI command builder)
+# compiled and its deps are not pulled in. Non-control (CLI command builder)
 # use is unaffected either way.
-control_mode = ["dep:bitflags"]
+control_mode = ["dep:bitflags", "dep:shlex"]
 
 # enable following default features for the library by default:
 #  * use latest tmux stable version
@@ -104,3 +104,6 @@ default = ["tmux_stable", "cmd_alias", "control_mode"]
 [dependencies]
 # control-mode interest mask (NotificationSet). Only required by control mode.
 bitflags = { version = "2", optional = true }
+# shell quoting for typed control-mode commands: quoting command arguments and
+# unquoting `#{q:...}` reply fields. Only required by control mode.
+shlex = { version = "1", optional = true }

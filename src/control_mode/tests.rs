@@ -323,3 +323,140 @@ fn control_session_executes_command() {
         "session id should start with '$': {reply:?}"
     );
 }
+
+// --- typed commands: shlex round-trip -----------------------------------
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_panes_parses_quoted_fields() {
+    use super::typed::ListPanes;
+
+    // A spaced window name and a spaced path: tmux's #{q:...} single-quotes
+    // them, and shlex must recover the original values.
+    let line = "%0 1 'my win' vim '/home/my dir' 4242";
+    let mut cmd = ListPanes::new();
+    cmd.push_body_line(line);
+    let panes = cmd.finish().unwrap();
+    assert_eq!(panes.len(), 1);
+    let p = &panes[0];
+    assert_eq!(p.pane_id, "%0");
+    assert_eq!(p.window_index, "1");
+    assert_eq!(p.window_name, "my win");
+    assert_eq!(p.current_command, "vim");
+    assert_eq!(p.current_path, "/home/my dir");
+    assert_eq!(p.pane_pid, Some(4242));
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_panes_parses_bare_fields() {
+    use super::typed::ListPanes;
+
+    let mut cmd = ListPanes::new();
+    cmd.push_body_line("%0 0 main zsh /home/x 100");
+    cmd.push_body_line("%1 0 main vim /home/x 101");
+    let panes = cmd.finish().unwrap();
+    assert_eq!(panes.len(), 2);
+    assert_eq!(panes[0].current_command, "zsh");
+    assert_eq!(panes[1].current_command, "vim");
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_panes_render_is_stable() {
+    use super::typed::ListPanes;
+
+    let cmd = ListPanes::new();
+    let rendered = cmd.render();
+    assert!(rendered.starts_with("list-panes -s -F "), "{rendered}");
+    // the format must carry the q: modifier so values get shell-quoted
+    assert!(rendered.contains("#{q:pane_id}"), "{rendered}");
+
+    let with_target = ListPanes::new().target("$3").render();
+    // shlex quotes the `$` (defensively), so check the value is carried,
+    // not an exact literal.
+    assert!(with_target.contains("-t "), "{with_target}");
+    assert!(with_target.contains("$3"), "{with_target}");
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_sessions_parses() {
+    use super::typed::ListSessions;
+
+    let mut cmd = ListSessions::new();
+    cmd.push_body_line("$0 main");
+    cmd.push_body_line("$1 'other name'");
+    let sessions = cmd.finish().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0].session_id, "$0");
+    assert_eq!(sessions[1].session_name, "other name");
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn display_message_collects_body() {
+    use super::typed::DisplayMessage;
+
+    let mut cmd = DisplayMessage::new("#{session_id}");
+    cmd.push_body_line("$0");
+    assert_eq!(cmd.finish().unwrap(), "$0");
+    // render quotes the argument.
+    let cmd2 = DisplayMessage::new("hello world");
+    assert_eq!(cmd2.render(), "display-message -p 'hello world'");
+}
+
+// --- live typed command (requires tmux; run with --ignored) -------------
+
+#[test]
+#[ignore = "requires a live tmux server"]
+#[cfg(feature = "control_mode")]
+fn list_panes_live() {
+    use std::process::{Command as StdCommand, Stdio};
+
+    use super::command::{Interest, NoopHandler};
+    use super::session::ControlSession;
+    use super::typed::ListPanes;
+
+    if !tmux_available() {
+        eprintln!("skipping: tmux not installed");
+        return;
+    }
+
+    let sock = format!("tic-typed-{}", std::process::id());
+    let session = format!("s{}", std::process::id());
+    let spaced_window = format!("my win {}", std::process::id());
+    let created = StdCommand::new("tmux")
+        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .status()
+        .unwrap()
+        .success();
+    assert!(created, "creating session");
+    // a spaced window name round-trips through #{q:window_name} + shlex
+    let renamed = StdCommand::new("tmux")
+        .args(["-L", &sock, "rename-window", "-t", &session, &spaced_window])
+        .status()
+        .unwrap()
+        .success();
+    assert!(renamed, "renaming window");
+
+    let child = StdCommand::new("tmux")
+        .args(["-L", &sock, "-C", "attach-session", "-t", &session])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
+    let panes = cs.execute(ListPanes::new()).unwrap();
+    drop(cs);
+    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+
+    assert!(!panes.is_empty(), "expected at least one pane: {panes:?}");
+    // the spaced name must survive quoting intact
+    assert!(
+        panes.iter().all(|p| p.window_name == spaced_window),
+        "spaced window name must survive quoting: {panes:?}"
+    );
+}
