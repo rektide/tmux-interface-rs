@@ -460,3 +460,339 @@ fn list_panes_live() {
         "spaced window name must survive quoting: {panes:?}"
     );
 }
+
+// --- typed commands: list-windows ---------------------------------------
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_windows_parses_quoted_fields() {
+    use super::typed::ListWindows;
+
+    // A spaced window name: tmux's #{q:window_name} single-quotes it.
+    let line = "@0 1 'my win' 1 2 $3";
+    let mut cmd = ListWindows::new();
+    cmd.push_body_line(line);
+    let windows = cmd.finish().unwrap();
+    assert_eq!(windows.len(), 1);
+    let w = &windows[0];
+    assert_eq!(w.window_id, "@0");
+    assert_eq!(w.window_index, "1");
+    assert_eq!(w.window_name, "my win");
+    assert!(w.window_active);
+    assert_eq!(w.window_panes, Some(2));
+    assert_eq!(w.session_id, "$3");
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_windows_parses_inactive_row() {
+    use super::typed::ListWindows;
+
+    let mut cmd = ListWindows::new();
+    cmd.push_body_line("@0 0 main 0 1 $0");
+    cmd.push_body_line("@1 1 other 1 1 $0");
+    let windows = cmd.finish().unwrap();
+    assert_eq!(windows.len(), 2);
+    assert!(!windows[0].window_active);
+    assert!(windows[1].window_active);
+    assert_eq!(windows[0].session_id, "$0");
+    assert_eq!(windows[1].session_id, "$0");
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_windows_render_is_stable() {
+    use super::typed::ListWindows;
+
+    let rendered = ListWindows::new().render();
+    assert!(rendered.starts_with("list-windows -F "), "{rendered}");
+    assert!(rendered.contains("#{q:window_id}"), "{rendered}");
+
+    let with_target = ListWindows::new().target("$3").render();
+    assert!(with_target.contains("-t "), "{with_target}");
+    assert!(with_target.contains("$3"), "{with_target}");
+    assert!(!with_target.contains(" -a"), "{with_target}");
+
+    let all = ListWindows::new().all_sessions().render();
+    assert!(all.contains(" -a"), "{all}");
+}
+
+#[test]
+#[ignore = "requires a live tmux server"]
+#[cfg(feature = "control_mode")]
+fn list_windows_live() {
+    use std::process::{Command as StdCommand, Stdio};
+
+    use super::command::{Interest, NoopHandler};
+    use super::session::ControlSession;
+    use super::typed::ListWindows;
+
+    if !tmux_available() {
+        eprintln!("skipping: tmux not installed");
+        return;
+    }
+
+    let sock = format!("tic-lw-{}", std::process::id());
+    let session = format!("s{}", std::process::id());
+    let spaced_window = format!("my win {}", std::process::id());
+    let created = StdCommand::new("tmux")
+        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .status()
+        .unwrap()
+        .success();
+    assert!(created, "creating session");
+    let renamed = StdCommand::new("tmux")
+        .args(["-L", &sock, "rename-window", "-t", &session, &spaced_window])
+        .status()
+        .unwrap()
+        .success();
+    assert!(renamed, "renaming window");
+
+    let child = StdCommand::new("tmux")
+        .args(["-L", &sock, "-C", "attach-session", "-t", &session])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
+    let windows = cs.execute(ListWindows::new().target(&session)).unwrap();
+    drop(cs);
+    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+
+    assert!(!windows.is_empty(), "expected at least one window: {windows:?}");
+    assert!(
+        windows.iter().all(|w| w.window_name == spaced_window),
+        "spaced window name must survive quoting: {windows:?}"
+    );
+    // session_id always resolves, even without -a
+    assert!(
+        windows.iter().all(|w| !w.session_id.is_empty()),
+        "session_id must be populated: {windows:?}"
+    );
+}
+
+// --- typed commands: list-clients ---------------------------------------
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_clients_parses_quoted_fields() {
+    use super::typed::ListClients;
+
+    // Tab-separated; spaced session name lives in one field.
+    let line = "/dev/pts/0\t/dev/pts/0\tmy session\t1234\t1\t80\t24";
+    let mut cmd = ListClients::new();
+    cmd.push_body_line(line);
+    let clients = cmd.finish().unwrap();
+    assert_eq!(clients.len(), 1);
+    let c = &clients[0];
+    assert_eq!(c.client_name, "/dev/pts/0");
+    assert_eq!(c.client_tty, "/dev/pts/0");
+    assert_eq!(c.client_session, "my session");
+    assert_eq!(c.client_pid, Some(1234));
+    assert!(c.client_control_mode);
+    assert_eq!(c.client_width, Some(80));
+    assert_eq!(c.client_height, Some(24));
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_clients_parses_empty_tty_for_control_client() {
+    use super::typed::ListClients;
+
+    // Control-mode clients have no real TTY → empty client_tty. Tab separator
+    // keeps alignment; space+shlex would collapse it.
+    let line = "client-42\t\ts0\t4242\t1\t80\t";
+    let mut cmd = ListClients::new();
+    cmd.push_body_line(line);
+    let clients = cmd.finish().unwrap();
+    assert_eq!(clients.len(), 1);
+    let c = &clients[0];
+    assert_eq!(c.client_name, "client-42");
+    assert_eq!(c.client_tty, "");
+    assert_eq!(c.client_session, "s0");
+    assert_eq!(c.client_pid, Some(4242));
+    assert!(c.client_control_mode);
+    assert_eq!(c.client_width, Some(80));
+    assert_eq!(c.client_height, None);
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_clients_parses_minimal_row() {
+    use super::typed::ListClients;
+
+    // Older tmux may leave pid/control_mode/width/height empty.
+    let line = "client0\t/dev/pts/1\ts0\t\t0\t\t";
+    let mut cmd = ListClients::new();
+    cmd.push_body_line(line);
+    let clients = cmd.finish().unwrap();
+    assert_eq!(clients.len(), 1);
+    let c = &clients[0];
+    assert_eq!(c.client_name, "client0");
+    assert_eq!(c.client_session, "s0");
+    assert!(!c.client_control_mode);
+    assert_eq!(c.client_pid, None);
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_clients_render_is_stable() {
+    use super::typed::ListClients;
+
+    let rendered = ListClients::new().render();
+    assert!(rendered.starts_with("list-clients -F "), "{rendered}");
+    assert!(rendered.contains("#{client_name}"), "{rendered}");
+    // tab separator, not space-delimited #{q:}
+    assert!(rendered.contains('\t'), "expected tab separator: {rendered}");
+
+    let with_target = ListClients::new().target("s0").render();
+    assert!(with_target.contains("-t "), "{with_target}");
+    assert!(with_target.contains("s0"), "{with_target}");
+}
+
+#[test]
+#[ignore = "requires a live tmux server"]
+#[cfg(feature = "control_mode")]
+fn list_clients_live() {
+    use std::process::{Command as StdCommand, Stdio};
+
+    use super::command::{Interest, NoopHandler};
+    use super::session::ControlSession;
+    use super::typed::ListClients;
+
+    if !tmux_available() {
+        eprintln!("skipping: tmux not installed");
+        return;
+    }
+
+    let sock = format!("tic-lc-{}", std::process::id());
+    let session = format!("s{}", std::process::id());
+    let created = StdCommand::new("tmux")
+        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .status()
+        .unwrap()
+        .success();
+    assert!(created, "creating session");
+
+    let child = StdCommand::new("tmux")
+        .args(["-L", &sock, "-C", "attach-session", "-t", &session])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
+    let clients = cs.execute(ListClients::new()).unwrap();
+    drop(cs);
+    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+
+    assert!(!clients.is_empty(), "expected at least one client: {clients:?}");
+    // The control-mode attach itself is a client in control mode — prove the
+    // field round-trips.
+    assert!(
+        clients.iter().any(|c| c.client_control_mode),
+        "at least one client should be in control mode (us): {clients:?}"
+    );
+}
+
+// --- typed commands: list-buffers ---------------------------------------
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_buffers_parses_quoted_fields() {
+    use super::typed::ListBuffers;
+
+    // Spaced buffer name + sample: #{q:buffer_name} single-quotes it.
+    let line = "'my buffer' 42 1700000000";
+    let mut cmd = ListBuffers::new();
+    cmd.push_body_line(line);
+    let buffers = cmd.finish().unwrap();
+    assert_eq!(buffers.len(), 1);
+    let b = &buffers[0];
+    assert_eq!(b.buffer_name, "my buffer");
+    assert_eq!(b.buffer_size, Some(42));
+    assert_eq!(b.buffer_created, Some(1700000000));
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_buffers_parses_minimal_row() {
+    use super::typed::ListBuffers;
+
+    // Older tmux may leave size/created empty.
+    let mut cmd = ListBuffers::new();
+    cmd.push_body_line("buf0");
+    let buffers = cmd.finish().unwrap();
+    assert_eq!(buffers.len(), 1);
+    assert_eq!(buffers[0].buffer_name, "buf0");
+    assert_eq!(buffers[0].buffer_size, None);
+    assert_eq!(buffers[0].buffer_created, None);
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_buffers_render_is_stable() {
+    use super::typed::ListBuffers;
+
+    let rendered = ListBuffers::new().render();
+    assert!(rendered.starts_with("list-buffers -F "), "{rendered}");
+    assert!(rendered.contains("#{q:buffer_name}"), "{rendered}");
+
+    let with_target = ListBuffers::new().target("s0").render();
+    assert!(with_target.contains("-t "), "{with_target}");
+    assert!(with_target.contains("s0"), "{with_target}");
+}
+
+#[test]
+#[ignore = "requires a live tmux server"]
+#[cfg(feature = "control_mode")]
+fn list_buffers_live() {
+    use std::process::{Command as StdCommand, Stdio};
+
+    use super::command::{Interest, NoopHandler, RawCommand};
+    use super::session::ControlSession;
+    use super::typed::ListBuffers;
+
+    if !tmux_available() {
+        eprintln!("skipping: tmux not installed");
+        return;
+    }
+
+    let sock = format!("tic-lb-{}", std::process::id());
+    let session = format!("s{}", std::process::id());
+    let payload = format!("tic-data-{}", std::process::id());
+    let created = StdCommand::new("tmux")
+        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .status()
+        .unwrap()
+        .success();
+    assert!(created, "creating session");
+
+    let child = StdCommand::new("tmux")
+        .args(["-L", &sock, "-C", "attach-session", "-t", &session])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
+    // Seed a buffer through the control session so its lifecycle is serialized
+    // ahead of the list-buffers block. Payload has no spaces, so no quoting.
+    let _: Vec<String> = cs
+        .execute(RawCommand::new(format!("set-buffer {payload}")))
+        .unwrap();
+    let buffers = cs.execute(ListBuffers::new()).unwrap();
+    drop(cs);
+    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+
+    let ours = buffers.iter().find(|b| b.buffer_size == Some(payload.len() as u64));
+    assert!(
+        ours.is_some(),
+        "expected a buffer of size {}: {buffers:?}",
+        payload.len()
+    );
+}
