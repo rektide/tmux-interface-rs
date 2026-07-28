@@ -94,18 +94,28 @@ cmd_alias = []
 # use is unaffected either way.
 control_mode = ["dep:bitflags", "dep:shlex"]
 
+# derive serde::Serialize on control-mode reply types (Pane, Window, Session,
+# Client, Buffer, OptionEntry, KeyBinding), PaneOutput, and Notification, so
+# controller apps can forward tmux state as JSON (or any serde format). Only
+# takes effect when control_mode is also on (the types live in that module).
+serde = ["dep:serde"]
+
 # enable following default features for the library by default:
 #  * use latest tmux stable version
 #  * use command alias, instead of full command name
 #  * build control mode support
-default = ["tmux_stable", "cmd_alias", "control_mode"]
+#  * derive Serialize on control-mode reply/event types
+default = ["tmux_stable", "cmd_alias", "control_mode", "serde"]
 
 
 [dependencies]
 # control-mode interest mask (NotificationSet). Only required by control mode.
 bitflags = { version = "2", optional = true }
+# Serialize derives on control-mode reply/event types. Only required by the
+# `serde` feature.
+serde = { version = "1", features = ["derive"], optional = true }
 # shell quoting for typed control-mode commands: quoting command arguments and
 # unquoting `#{q:...}` reply fields. Only required by control mode.
 shlex = { version = "1", optional = true }
-thiserror = "2.0.19"
-tracing = "0.1.44"
+thiserror = "2"
+tracing = "0.1"

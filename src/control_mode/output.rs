@@ -5,6 +5,7 @@
 /// application wrote — interpreting terminal escape sequences is
 /// terminal-emulation and out of scope for this crate.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct PaneOutput {
     pub pane_id: String,
     pub data: Vec<u8>,

@@ -1090,3 +1090,29 @@ fn list_keys_live() {
         "key and command must be populated: {bindings:?}"
     );
 }
+
+// --- serde: every reply/event type impls Serialize ----------------------
+
+#[cfg(all(test, feature = "serde"))]
+mod serialize_bound {
+    use super::super::notification::Notification;
+    use super::super::output::PaneOutput;
+    use super::super::typed::{Buffer, Client, KeyBinding, OptionEntry, Pane, Session, Window};
+
+    // Compile-time proof: if any reply/event type loses its Serialize derive
+    // (or a new one is added without it), this stops compiling.
+    fn _assert_serialize<T: serde::Serialize>() {}
+
+    #[test]
+    fn reply_types_are_serializable() {
+        _assert_serialize::<Pane>();
+        _assert_serialize::<Session>();
+        _assert_serialize::<Window>();
+        _assert_serialize::<Client>();
+        _assert_serialize::<Buffer>();
+        _assert_serialize::<OptionEntry>();
+        _assert_serialize::<KeyBinding>();
+        _assert_serialize::<PaneOutput>();
+        _assert_serialize::<Notification>();
+    }
+}

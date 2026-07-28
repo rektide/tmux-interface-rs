@@ -8,6 +8,7 @@ use bitflags::bitflags;
 /// Payloads that are opaque tmux tokens (e.g. layout strings) are preserved
 /// verbatim rather than interpreted — tmux accepts them back unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[allow(clippy::module_name_repetitions)]
 pub enum Notification {
     /// `%session-changed $session session-name`

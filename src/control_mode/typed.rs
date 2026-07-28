@@ -48,6 +48,7 @@ fn shell_quote(s: &str) -> String {
 /// One pane, as reported by [`ListPanes`]. Fields are exactly those the command
 /// queries — focused, not the full `variables::Pane`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Pane {
     pub pane_id: String,
     pub window_index: String,
@@ -112,6 +113,7 @@ impl Command for ListPanes {
 
 /// One session, as reported by [`ListSessions`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Session {
     pub session_id: String,
     pub session_name: String,
@@ -190,6 +192,7 @@ impl Command for DisplayMessage {
 /// command queries. `session_id` is always populated: tmux resolves
 /// `#{session_id}` against the window's session even without `-a`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Window {
     pub window_id: String,
     pub window_index: String,
@@ -278,6 +281,7 @@ impl Command for ListWindows {
 /// fields would collapse under `shlex::split` and lose alignment. Tabs never
 /// appear in tmux name/tty/session values, so this is safe in practice.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Client {
     pub client_name: String,
     pub client_tty: String,
@@ -347,6 +351,7 @@ impl Command for ListClients {
 /// tmux ^2.3 and `buffer_created` requires ^2.6; on older tmux they come back
 /// empty / `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Buffer {
     pub buffer_name: String,
     pub buffer_size: Option<u64>,
@@ -499,6 +504,7 @@ impl Command for CapturePane {
 /// `finish` time from the scope flags you set on the builder (the option's
 /// value line itself does not carry scope).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct OptionEntry {
     pub scope: String,
     pub name: String,
@@ -652,6 +658,7 @@ impl Command for ShowOptions {
 
 /// One key binding, as reported by [`ListKeys`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct KeyBinding {
     pub key_table: String,
     pub key: String,
