@@ -796,3 +796,297 @@ fn list_buffers_live() {
         payload.len()
     );
 }
+
+// --- typed commands: capture-pane ---------------------------------------
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn capture_pane_collects_body() {
+    use super::typed::CapturePane;
+
+    let mut cmd = CapturePane::new();
+    cmd.push_body_line("hello");
+    cmd.push_body_line("world");
+    assert_eq!(cmd.finish().unwrap(), "hello\nworld");
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn capture_pane_render_is_stable() {
+    use super::typed::CapturePane;
+
+    // -p is always present (control mode reads capture from the body).
+    let rendered = CapturePane::new().render();
+    assert_eq!(rendered, "capture-pane -p");
+
+    let rich = CapturePane::new()
+        .target("%5")
+        .start("-10")
+        .end("-")
+        .escapes()
+        .join_wrap()
+        .render();
+    assert!(rich.starts_with("capture-pane -p "), "{rich}");
+    for flag in [" -e", " -J", " -S ", " -E ", " -t "] {
+        assert!(rich.contains(flag), "missing {flag:?} in: {rich}");
+    }
+}
+
+#[test]
+#[ignore = "requires a live tmux server"]
+#[cfg(feature = "control_mode")]
+fn capture_pane_live() {
+    use std::process::{Command as StdCommand, Stdio};
+    use std::time::Duration;
+
+    use super::command::{Interest, NoopHandler};
+    use super::session::ControlSession;
+    use super::typed::CapturePane;
+
+    if !tmux_available() {
+        eprintln!("skipping: tmux not installed");
+        return;
+    }
+
+    let sock = format!("tic-cp-{}", std::process::id());
+    let session = format!("s{}", std::process::id());
+    let mark = format!("TICMARK-{}", std::process::id());
+    let created = StdCommand::new("tmux")
+        .args([
+            "-L", &sock, "new-session", "-d", "-s", &session,
+            "sh", "-c", &format!("printf '{}\\n'; sleep 60", mark),
+        ])
+        .status()
+        .unwrap()
+        .success();
+    assert!(created, "creating session");
+    // let the pane command render before we attach + capture
+    std::thread::sleep(Duration::from_millis(300));
+
+    let child = StdCommand::new("tmux")
+        .args(["-L", &sock, "-C", "attach-session", "-t", &session])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
+    let captured = cs.execute(CapturePane::new().target(&session)).unwrap();
+    drop(cs);
+    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+
+    assert!(
+        captured.contains(&mark),
+        "capture should contain mark {:?}: {captured:?}",
+        mark
+    );
+}
+
+// --- typed commands: show-options ---------------------------------------
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn show_options_parses_simple_and_quoted_values() {
+    use super::typed::ShowOptions;
+
+    let mut cmd = ShowOptions::new();
+    cmd.push_body_line("escape-time 50");
+    cmd.push_body_line("default-command \"echo hi there\"");
+    cmd.push_body_line("command-alias[0] split-pane=split-window");
+    let opts = cmd.finish().unwrap();
+    assert_eq!(opts.len(), 3);
+    assert_eq!(opts[0].name, "escape-time");
+    assert_eq!(opts[0].value, "50");
+    // multi-word value is unquoted by shlex
+    assert_eq!(opts[1].name, "default-command");
+    assert_eq!(opts[1].value, "echo hi there");
+    // array option name carries its index
+    assert_eq!(opts[2].name, "command-alias[0]");
+    assert_eq!(opts[2].value, "split-pane=split-window");
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn show_options_stamps_scope_at_finish() {
+    use super::typed::ShowOptions;
+
+    let mut cmd = ShowOptions::new().server();
+    cmd.push_body_line("escape-time 50");
+    let opts = cmd.finish().unwrap();
+    assert_eq!(opts[0].scope, "server");
+
+    let mut cmd = ShowOptions::new().window();
+    cmd.push_body_line("mode-keys emacs");
+    assert_eq!(cmd.finish().unwrap()[0].scope, "window");
+
+    // default (no scope flag) is session
+    let mut cmd = ShowOptions::new();
+    cmd.push_body_line("default-command x");
+    assert_eq!(cmd.finish().unwrap()[0].scope, "session");
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn show_options_render_is_stable() {
+    use super::typed::ShowOptions;
+
+    // Crucially: show-options does NOT support -F. The render must never emit one.
+    let rendered = ShowOptions::new().server().render();
+    assert_eq!(rendered, "show-options -s");
+    assert!(!rendered.contains(" -F"), "show-options has no -F: {rendered}");
+
+    let rich = ShowOptions::new().window().global().hidden().render();
+    for flag in [" -g", " -w", " -H"] {
+        assert!(rich.contains(flag), "missing {flag:?}: {rich}");
+    }
+    assert!(!rich.contains(" -F"), "no -F: {rich}");
+}
+
+#[test]
+#[ignore = "requires a live tmux server"]
+#[cfg(feature = "control_mode")]
+fn show_options_live() {
+    use std::process::{Command as StdCommand, Stdio};
+
+    use super::command::{Interest, NoopHandler};
+    use super::session::ControlSession;
+    use super::typed::ShowOptions;
+
+    if !tmux_available() {
+        eprintln!("skipping: tmux not installed");
+        return;
+    }
+
+    let sock = format!("tic-so-{}", std::process::id());
+    let session = format!("s{}", std::process::id());
+    let created = StdCommand::new("tmux")
+        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .status()
+        .unwrap()
+        .success();
+    assert!(created, "creating session");
+
+    let child = StdCommand::new("tmux")
+        .args(["-L", &sock, "-C", "attach-session", "-t", &session])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
+    let opts = cs.execute(ShowOptions::new().server()).unwrap();
+    drop(cs);
+    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+
+    assert!(!opts.is_empty(), "expected server options: {opts:?}");
+    assert!(
+        opts.iter().all(|o| o.scope == "server"),
+        "scope must be stamped: {opts:?}"
+    );
+    assert!(
+        opts.iter().any(|o| o.name == "escape-time"),
+        "escape-time should be a server option: {opts:?}"
+    );
+}
+
+// --- typed commands: list-keys ------------------------------------------
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_keys_parses_columnar_with_spaced_command() {
+    use super::typed::ListKeys;
+
+    // Real shape: multi-space alignment gap, command contains spaces + \;
+    let line = "bind-key    -T prefix Space   next-layout";
+    let mut cmd = ListKeys::new();
+    cmd.push_body_line(line);
+    let bindings = cmd.finish().unwrap();
+    assert_eq!(bindings.len(), 1);
+    let b = &bindings[0];
+    assert_eq!(b.key_table, "prefix");
+    assert_eq!(b.key, "Space");
+    assert_eq!(b.command, "next-layout");
+
+    // Command with internal spaces and an escaped separator.
+    let mut cmd = ListKeys::new();
+    cmd.push_body_line("bind-key -T root MouseDown1Pane            select-pane -t = \\; send-keys -M");
+    let b = &cmd.finish().unwrap()[0];
+    assert_eq!(b.key_table, "root");
+    assert_eq!(b.key, "MouseDown1Pane");
+    assert_eq!(b.command, "select-pane -t = \\; send-keys -M");
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_keys_skips_non_binding_lines() {
+    use super::typed::ListKeys;
+
+    let mut cmd = ListKeys::new();
+    cmd.push_body_line("not a binding line");
+    cmd.push_body_line("bind-key -T prefix !       break-pane");
+    assert_eq!(cmd.finish().unwrap().len(), 1);
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_keys_render_is_stable() {
+    use super::typed::ListKeys;
+
+    // list-keys has no -F.
+    let rendered = ListKeys::new().table("prefix").render();
+    assert_eq!(rendered, "list-keys -T prefix");
+    assert!(!rendered.contains(" -F"), "list-keys has no -F: {rendered}");
+
+    let all = ListKeys::new().all().render();
+    assert!(all.contains(" -a"), "{all}");
+}
+
+#[test]
+#[ignore = "requires a live tmux server"]
+#[cfg(feature = "control_mode")]
+fn list_keys_live() {
+    use std::process::{Command as StdCommand, Stdio};
+
+    use super::command::{Interest, NoopHandler};
+    use super::session::ControlSession;
+    use super::typed::ListKeys;
+
+    if !tmux_available() {
+        eprintln!("skipping: tmux not installed");
+        return;
+    }
+
+    let sock = format!("tic-lk-{}", std::process::id());
+    let session = format!("s{}", std::process::id());
+    let created = StdCommand::new("tmux")
+        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .status()
+        .unwrap()
+        .success();
+    assert!(created, "creating session");
+
+    let child = StdCommand::new("tmux")
+        .args(["-L", &sock, "-C", "attach-session", "-t", &session])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
+    let bindings = cs.execute(ListKeys::new().table("prefix")).unwrap();
+    drop(cs);
+    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+
+    assert!(!bindings.is_empty(), "expected prefix bindings: {bindings:?}");
+    assert!(
+        bindings.iter().all(|b| b.key_table == "prefix"),
+        "all bindings should be from the prefix table: {bindings:?}"
+    );
+    assert!(
+        bindings.iter().all(|b| !b.key.is_empty() && !b.command.is_empty()),
+        "key and command must be populated: {bindings:?}"
+    );
+}

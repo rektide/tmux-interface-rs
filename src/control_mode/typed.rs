@@ -404,3 +404,338 @@ impl Command for ListBuffers {
         Ok(self.buffers)
     }
 }
+
+// === capture-pane =======================================================
+
+/// `capture-pane -p` as a typed control-mode command. Reply is the captured
+/// pane text, body lines joined with `\n` (tmux's own line breaks; pass
+/// [`join_wrap`](CapturePane::join_wrap) to additionally collapse soft wraps).
+///
+/// `-p` (print to stdout) is always set: in control mode we read the capture
+/// from the `%begin..%end` body, so the other flags control *what* tmux
+/// captures, not how it's delivered.
+#[derive(Default)]
+pub struct CapturePane {
+    target: Option<String>,
+    start: Option<String>,
+    end: Option<String>,
+    escapes: bool,
+    join_wrap: bool,
+    alternate: bool,
+    body: Vec<String>,
+}
+
+impl CapturePane {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Target pane (`-t`), e.g. `%5` or `@0.1`.
+    pub fn target(mut self, target: impl Into<String>) -> Self {
+        self.target = Some(target.into());
+        self
+    }
+    /// Start line (`-S`). Negative for scrollback history (e.g. `-10`); `0`
+    /// (default) is the top of the visible pane.
+    pub fn start(mut self, start: impl Into<String>) -> Self {
+        self.start = Some(start.into());
+        self
+    }
+    /// End line (`-E`). Negative for scrollback; `-` for the last line (default).
+    pub fn end(mut self, end: impl Into<String>) -> Self {
+        self.end = Some(end.into());
+        self
+    }
+    /// `-e`: include terminal escape sequences in the capture.
+    pub fn escapes(mut self) -> Self {
+        self.escapes = true;
+        self
+    }
+    /// `-J`: join wrapped lines — remove newlines created by soft-wrapping.
+    pub fn join_wrap(mut self) -> Self {
+        self.join_wrap = true;
+        self
+    }
+    /// `-a`: capture the alternate screen (tmux ^3.3).
+    pub fn alternate(mut self) -> Self {
+        self.alternate = true;
+        self
+    }
+}
+
+impl Command for CapturePane {
+    type Reply = String;
+    fn render(&self) -> String {
+        let mut s = String::from("capture-pane -p");
+        if self.alternate {
+            s.push_str(" -a");
+        }
+        if self.escapes {
+            s.push_str(" -e");
+        }
+        if self.join_wrap {
+            s.push_str(" -J");
+        }
+        if let Some(start) = self.start.as_ref() {
+            s.push_str(&format!(" -S {}", shell_quote(start)));
+        }
+        if let Some(end) = self.end.as_ref() {
+            s.push_str(&format!(" -E {}", shell_quote(end)));
+        }
+        if let Some(t) = self.target.as_ref() {
+            s.push_str(&format!(" -t {}", shell_quote(t)));
+        }
+        s
+    }
+    fn push_body_line(&mut self, line: &str) {
+        self.body.push(line.to_string());
+    }
+    fn finish(self) -> Result<String, Error> {
+        Ok(self.body.join("\n"))
+    }
+}
+
+// === show-options =======================================================
+
+/// One option entry, as reported by [`ShowOptions`]. `scope` is filled in at
+/// `finish` time from the scope flags you set on the builder (the option's
+/// value line itself does not carry scope).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OptionEntry {
+    pub scope: String,
+    pub name: String,
+    pub value: String,
+}
+
+/// `show-options` as a typed control-mode command. Reply is a list of
+/// [`OptionEntry`].
+///
+/// `show-options` does **not** support `-F`, so this parses the default
+/// `name value` output. tmux shell-quotes multi-word values (e.g.
+/// `default-command "echo hi there"`), so the whole line is run through
+/// `shlex::split`: field 0 is the name, the remaining fields re-joined with a
+/// single space are the unquoted value. Scope flags select which option table
+/// is queried:
+///
+/// - [`server`](ShowOptions::server) (`-s`) — server options
+/// - [`global`](ShowOptions::global) (`-g`) — global session/window options
+/// - [`window`](ShowOptions::window) (`-w`) — window options (default is session)
+/// - [`pane`](ShowOptions::pane) (`-p`) — pane options (tmux ^2.6)
+///
+/// Array options come back as one entry per index (e.g. `command-alias[0]`,
+/// `command-alias[1]`, …), each as its own name.
+#[derive(Default)]
+pub struct ShowOptions {
+    target: Option<String>,
+    server: bool,
+    global: bool,
+    window: bool,
+    pane: bool,
+    hidden: bool,
+    inherited_only: bool,
+    unset_only: bool,
+    options: Vec<OptionEntry>,
+}
+
+impl ShowOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Target session/window (`-t`).
+    pub fn target(mut self, target: impl Into<String>) -> Self {
+        self.target = Some(target.into());
+        self
+    }
+    pub fn server(mut self) -> Self {
+        self.server = true;
+        self
+    }
+    pub fn global(mut self) -> Self {
+        self.global = true;
+        self
+    }
+    pub fn window(mut self) -> Self {
+        self.window = true;
+        self
+    }
+    pub fn pane(mut self) -> Self {
+        self.pane = true;
+        self
+    }
+    /// `-H`: include hidden options.
+    pub fn hidden(mut self) -> Self {
+        self.hidden = true;
+        self
+    }
+    /// `-A`: only options inherited from the parent scope (tmux ^3.0).
+    pub fn inherited_only(mut self) -> Self {
+        self.inherited_only = true;
+        self
+    }
+    /// `-U`: only options unset in this scope (tmux ^3.0).
+    pub fn unset_only(mut self) -> Self {
+        self.unset_only = true;
+        self
+    }
+
+    /// Human-readable scope label for the flags currently set. Drives the
+    /// `scope` field stamped onto each [`OptionEntry`] at `finish`.
+    fn scope_label(&self) -> &'static str {
+        if self.server {
+            "server"
+        } else if self.pane {
+            "pane"
+        } else if self.window {
+            "window"
+        } else if self.global {
+            "global"
+        } else {
+            "session"
+        }
+    }
+}
+
+impl Command for ShowOptions {
+    type Reply = Vec<OptionEntry>;
+    fn render(&self) -> String {
+        let mut s = String::from("show-options");
+        if self.server {
+            s.push_str(" -s");
+        }
+        if self.global {
+            s.push_str(" -g");
+        }
+        if self.window {
+            s.push_str(" -w");
+        }
+        if self.pane {
+            s.push_str(" -p");
+        }
+        if self.hidden {
+            s.push_str(" -H");
+        }
+        if self.inherited_only {
+            s.push_str(" -A");
+        }
+        if self.unset_only {
+            s.push_str(" -U");
+        }
+        if let Some(t) = self.target.as_ref() {
+            s.push_str(&format!(" -t {}", shell_quote(t)));
+        }
+        s
+    }
+    fn push_body_line(&mut self, line: &str) {
+        // `name value` — value is shell-quoted by tmux when it contains spaces.
+        let Some(fields) = shlex::split(line) else {
+            return;
+        };
+        if fields.is_empty() {
+            return;
+        }
+        let name = fields[0].clone();
+        let value = fields[1..].join(" ");
+        self.options.push(OptionEntry {
+            scope: String::new(),
+            name,
+            value,
+        });
+    }
+    fn finish(mut self) -> Result<Vec<OptionEntry>, Error> {
+        let scope = self.scope_label();
+        for opt in &mut self.options {
+            opt.scope = scope.to_string();
+        }
+        Ok(self.options)
+    }
+}
+
+// === list-keys ==========================================================
+
+/// One key binding, as reported by [`ListKeys`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KeyBinding {
+    pub key_table: String,
+    pub key: String,
+    pub command: String,
+}
+
+/// `list-keys` as a typed control-mode command.
+///
+/// `list-keys` does **not** support `-F`, so this parses the default
+/// `bind-key -T <table> <key> <command>` output. tmux aligns columns with runs
+/// of spaces and the bound command may itself contain spaces (and `\;`), so the
+/// parser strips the fixed `bind-key -T <table>` prefix and then peels the
+/// `<key>` token off the front of the remainder, taking everything after the
+/// gap as the `command`. Notes (`-N`) are a different output shape and are not
+/// captured here.
+#[derive(Default)]
+pub struct ListKeys {
+    table: Option<String>,
+    all: bool,
+    first_only: bool,
+    bindings: Vec<KeyBinding>,
+}
+
+impl ListKeys {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Restrict to one key table (`-T`), e.g. `prefix` or `copy-mode-vi`.
+    pub fn table(mut self, table: impl Into<String>) -> Self {
+        self.table = Some(table.into());
+        self
+    }
+    /// `-a`: include all bindings (tmux ^3.3).
+    pub fn all(mut self) -> Self {
+        self.all = true;
+        self
+    }
+    /// `-1`: only the first binding when several match (tmux ^3.2).
+    pub fn first_only(mut self) -> Self {
+        self.first_only = true;
+        self
+    }
+}
+
+impl Command for ListKeys {
+    type Reply = Vec<KeyBinding>;
+    fn render(&self) -> String {
+        let mut s = String::from("list-keys");
+        if self.all {
+            s.push_str(" -a");
+        }
+        if self.first_only {
+            s.push_str(" -1");
+        }
+        if let Some(t) = self.table.as_ref() {
+            s.push_str(&format!(" -T {}", shell_quote(t)));
+        }
+        s
+    }
+    fn push_body_line(&mut self, line: &str) {
+        // `bind-key <gap> -T <table> <key> <gap> <command...>`
+        let Some(rest) = line.strip_prefix("bind-key") else {
+            return;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix("-T") else {
+            return;
+        };
+        let rest = rest.trim_start();
+        let Some((table, rest)) = rest.split_once(char::is_whitespace) else {
+            return;
+        };
+        let rest = rest.trim_start();
+        let Some((key, command)) = rest.split_once(char::is_whitespace) else {
+            return;
+        };
+        self.bindings.push(KeyBinding {
+            key_table: table.to_string(),
+            key: key.to_string(),
+            command: command.trim_start().to_string(),
+        });
+    }
+    fn finish(self) -> Result<Vec<KeyBinding>, Error> {
+        Ok(self.bindings)
+    }
+}
