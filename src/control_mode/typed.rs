@@ -1,13 +1,29 @@
-//! Typed control-mode commands: [`Command`] impls that render a fixed
-//! `#{q:...}` format and parse the `%begin..%end` body into focused reply
-//! types with [`shlex`].
+//! Typed control-mode commands: [`Command`] impls that render a tmux command
+//! line and parse the `%begin..%end` body into focused reply types.
 //!
-//! Why `#{q:...}` + shlex rather than a custom separator: tmux's `q:` format
-//! modifier shell-quotes each value, and joining fields with a space lets us
-//! parse the whole body line with one `shlex::split` call — which correctly
-//! handles values containing the separator, spaces, or shell metacharacters.
-//! Splitting on a literal `|`/tab would silently corrupt on a value that
-//! contained it.
+//! # Parsing shapes
+//!
+//! tmux emits a few different output shapes and this module meets each where
+//! it is, rather than forcing one scheme:
+//!
+//! - **`#{q:}` + shlex rows** (`ListPanes`, `ListSessions`, `ListWindows`,
+//!   `ListBuffers`): tmux's `q:` format modifier shell-quotes each value, so
+//!   joining fields with a space lets a single `shlex::split` recover them —
+//!   handling values containing the separator, spaces, or shell metacharacters.
+//!   Caveat: `#{q:}` does not quote empty values, so this only works when
+//!   every field is reliably non-empty.
+//! - **Tab-separated rows** (`ListClients`): some fields (e.g. `client_tty`
+//!   for control-mode clients) are legitimately empty, which `#{q:}`+shlex
+//!   collapses and loses alignment on. Raw `#{...}` fields joined with `\t`
+//!   preserve alignment; tabs never appear in tmux name/tty/session values.
+//! - **Single-buffer** (`DisplayMessage`, `CapturePane`): the body lines ARE
+//!   the reply, joined with `\n`.
+//! - **Default-output parsing** (`ShowOptions`, `ListKeys`): some commands
+//!   reject `-F`, so we parse their native `name value` / `bind-key -T …`
+//!   output directly.
+//!
+//! Optional/bool/numeric field extraction across the row shapes is shared via
+//! the [`fields`](crate::control_mode::fields) helpers.
 //!
 //! These reply types are deliberately focused (the fields each command
 //! queries). The crate's [`variables`](crate::variables) layer (`Pane`,
@@ -17,6 +33,7 @@
 use crate::Error;
 
 use super::command::Command;
+use super::fields::{flag, opt_parse};
 
 /// Shell-quote a value for interpolation into a tmux command line. Falls back
 /// to the raw string on the only error (NUL byte), which tmux will reject with
@@ -85,7 +102,7 @@ impl Command for ListPanes {
             window_name: fields[2].clone(),
             current_command: fields[3].clone(),
             current_path: fields[4].clone(),
-            pane_pid: fields.get(5).and_then(|s| s.parse().ok()),
+            pane_pid: opt_parse(&fields, 5),
         });
     }
     fn finish(self) -> Result<Vec<Pane>, Error> {
@@ -237,11 +254,8 @@ impl Command for ListWindows {
             window_id: fields[0].clone(),
             window_index: fields[1].clone(),
             window_name: fields[2].clone(),
-            window_active: fields[3] == "1",
-            window_panes: fields
-                .get(4)
-                .filter(|s| !s.is_empty())
-                .and_then(|s| s.parse().ok()),
+            window_active: flag(&fields, 3),
+            window_panes: opt_parse(&fields, 4),
             session_id: fields.get(5).cloned().unwrap_or_default(),
         });
     }
@@ -316,19 +330,10 @@ impl Command for ListClients {
             client_name: fields[0].to_string(),
             client_tty: fields[1].to_string(),
             client_session: fields[2].to_string(),
-            client_pid: fields
-                .get(3)
-                .filter(|s| !s.is_empty())
-                .and_then(|s| s.parse().ok()),
-            client_control_mode: fields.get(4).is_some_and(|s| *s == "1"),
-            client_width: fields
-                .get(5)
-                .filter(|s| !s.is_empty())
-                .and_then(|s| s.parse().ok()),
-            client_height: fields
-                .get(6)
-                .filter(|s| !s.is_empty())
-                .and_then(|s| s.parse().ok()),
+            client_pid: opt_parse(&fields, 3),
+            client_control_mode: flag(&fields, 4),
+            client_width: opt_parse(&fields, 5),
+            client_height: opt_parse(&fields, 6),
         });
     }
     fn finish(self) -> Result<Vec<Client>, Error> {
@@ -390,14 +395,8 @@ impl Command for ListBuffers {
         }
         self.buffers.push(Buffer {
             buffer_name: fields[0].clone(),
-            buffer_size: fields
-                .get(1)
-                .filter(|s| !s.is_empty())
-                .and_then(|s| s.parse().ok()),
-            buffer_created: fields
-                .get(2)
-                .filter(|s| !s.is_empty())
-                .and_then(|s| s.parse().ok()),
+            buffer_size: opt_parse(&fields, 1),
+            buffer_created: opt_parse(&fields, 2),
         });
     }
     fn finish(self) -> Result<Vec<Buffer>, Error> {

@@ -26,6 +26,7 @@
 //!
 pub mod command;
 pub mod constants;
+pub mod fields;
 pub mod notification;
 pub mod output;
 pub mod parser;
