@@ -1069,3 +1069,182 @@ impl Command for ListCommands {
         Ok(self.commands)
     }
 }
+
+// === find-window ========================================================
+
+/// `find-window` as a typed control-mode command.
+///
+/// **This command produces no stdout.** `find-window` searches window names,
+/// titles, and visible content for a glob(7) pattern (or, with
+/// [`regex`](FindWindow::regex), a regular expression) and presents the matches
+/// **interactively** by entering tmux's window mode on the target pane — it is
+/// not a `list-*`/`-F` command. Probing tmux 3.6 in control mode confirms this:
+/// every invocation yields an empty `%begin..%end` block (a
+/// `%pane-mode-changed` notification fires alongside it), and `-F` is rejected
+/// as `unknown flag -F`. There is simply nothing to parse.
+///
+/// The typed [`Reply`](Command::Reply) is therefore `()`. This wrapper exists
+/// for ergonomic command construction (flags + shell-quoting of the
+/// match-string) and so that a malformed search still surfaces as a `%error`
+/// block (e.g. a missing match-string reports `too few arguments`).
+///
+/// Flag mapping (see tmux's `find-window`): [`content`](Self::content) (`-C`)
+/// restricts matching to visible pane contents, [`name`](Self::name) (`-N`) to
+/// window names, [`title`](Self::title) (`-T`) to window titles; the default
+/// search scope is equivalent to `-CNT`. [`regex`](Self::regex) (`-r`) treats
+/// the match-string as a regular expression rather than a glob,
+/// [`ignore_case`](Self::ignore_case) (`-i`) makes the match case-insensitive,
+/// and [`zoom`](Self::zoom) (`-Z`) zooms the target pane while the mode is
+/// active. [`target`](Self::target) (`-t`) is a *pane* target. (Alias: `findw`.)
+#[derive(Default)]
+pub struct FindWindow {
+    target: Option<String>,
+    content: bool,
+    name: bool,
+    title: bool,
+    regex: bool,
+    ignore_case: bool,
+    zoom: bool,
+    match_string: String,
+}
+
+impl FindWindow {
+    /// Construct a `find-window` for the given glob/regex match-string. The
+    /// match-string is **required** by tmux, so it is taken here rather than
+    /// via a builder method.
+    pub fn new(match_string: impl Into<String>) -> Self {
+        Self {
+            match_string: match_string.into(),
+            ..Self::default()
+        }
+    }
+    /// `-t target-pane`: the pane whose session the search is scoped to and
+    /// whose pane enters window mode.
+    pub fn target(mut self, target: impl Into<String>) -> Self {
+        self.target = Some(target.into());
+        self
+    }
+    /// `-C`: match only visible window contents.
+    pub fn content(mut self) -> Self {
+        self.content = true;
+        self
+    }
+    /// `-N`: match only window names.
+    pub fn name(mut self) -> Self {
+        self.name = true;
+        self
+    }
+    /// `-T`: match only window titles.
+    pub fn title(mut self) -> Self {
+        self.title = true;
+        self
+    }
+    /// `-r`: treat the match-string as a regular expression (default is a
+    /// glob(7) pattern).
+    pub fn regex(mut self) -> Self {
+        self.regex = true;
+        self
+    }
+    /// `-i`: case-insensitive match.
+    pub fn ignore_case(mut self) -> Self {
+        self.ignore_case = true;
+        self
+    }
+    /// `-Z`: zoom the target pane for the duration of the window mode.
+    pub fn zoom(mut self) -> Self {
+        self.zoom = true;
+        self
+    }
+}
+
+impl Command for FindWindow {
+    type Reply = ();
+    fn render(&self) -> String {
+        let mut s = String::from("find-window");
+        if self.content {
+            s.push_str(" -C");
+        }
+        if self.name {
+            s.push_str(" -N");
+        }
+        if self.title {
+            s.push_str(" -T");
+        }
+        if self.regex {
+            s.push_str(" -r");
+        }
+        if self.ignore_case {
+            s.push_str(" -i");
+        }
+        if self.zoom {
+            s.push_str(" -Z");
+        }
+        if let Some(t) = self.target.as_ref() {
+            s.push_str(&format!(" -t {}", shell_quote(t)));
+        }
+        s.push_str(&format!(" {}", shell_quote(&self.match_string)));
+        s
+    }
+    fn push_body_line(&mut self, _line: &str) {
+        // find-window enters an interactive mode and emits no body lines; any
+        // line that did arrive has no defined shape to parse, so it is ignored.
+    }
+    fn finish(self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+// === show-buffer ========================================================
+
+/// `show-buffer` as a typed control-mode command. Reply is the buffer's
+/// contents — the `%begin..%end` body lines joined with `\n`. This is a
+/// **single-buffer reply**, shaped like [`DisplayMessage`] and [`CapturePane`]:
+/// body lines are accumulated verbatim in
+/// [`push_body_line`](Command::push_body_line) and the [`Reply`](Command::Reply)
+/// is the joined `String`.
+///
+/// `show-buffer [-b buffer-name]` prints a paste buffer's contents to stdout.
+/// With no `-b` it prints the most recently added buffer;
+/// [`buffer`](ShowBuffer::buffer) (`-b <name>`) selects a named one. A
+/// nonexistent buffer is reported by tmux as a `%error` block (surfaced to the
+/// caller as an [`Error`]), so the `Ok(String)` path only carries real contents.
+///
+/// Note: `paste-buffer` is the related command for *inserting* a buffer into a
+/// pane (`paste-buffer -p` prints to stdout like this command does). As of tmux
+/// 3.6 `show-buffer` is **not** marked deprecated and remains the straightforward
+/// way to read a buffer's text. (Alias: `showb`.)
+#[derive(Default)]
+pub struct ShowBuffer {
+    buffer: Option<String>,
+    body: Vec<String>,
+}
+
+impl ShowBuffer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// `-b buffer-name`: select a named buffer. If omitted, tmux shows the most
+    /// recently added buffer.
+    pub fn buffer(mut self, buffer: impl Into<String>) -> Self {
+        self.buffer = Some(buffer.into());
+        self
+    }
+}
+
+impl Command for ShowBuffer {
+    type Reply = String;
+    fn render(&self) -> String {
+        let mut s = String::from("show-buffer");
+        if let Some(b) = self.buffer.as_ref() {
+            s.push_str(&format!(" -b {}", shell_quote(b)));
+        }
+        s
+    }
+    fn push_body_line(&mut self, line: &str) {
+        self.body.push(line.to_string());
+    }
+    fn finish(self) -> Result<String, Error> {
+        Ok(self.body.join("\n"))
+    }
+}
+

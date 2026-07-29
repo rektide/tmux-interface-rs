@@ -1425,6 +1425,193 @@ fn list_commands_live() {
     assert_eq!(one[0].alias, "lscm");
 }
 
+// --- typed commands: find-window ----------------------------------------
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn find_window_render_is_stable() {
+    use super::typed::FindWindow;
+
+    // find-window has no -F (it is an interactive/mode command, not a list
+    // command) and the match-string is a required positional that must be
+    // shell-quoted.
+    let bare = FindWindow::new("findme").render();
+    assert!(bare.starts_with("find-window "), "{bare}");
+    assert!(bare.ends_with(" findme"), "{bare}");
+    assert!(!bare.contains(" -F"), "find-window has no -F: {bare}");
+
+    // A spaced match-string is shell-quoted.
+    let spaced = FindWindow::new("two words").render();
+    assert!(spaced.contains("'two words'"), "{spaced}");
+
+    // Every flag is rendered, in declared order, ahead of -t and the match.
+    let rich = FindWindow::new("pat")
+        .content()
+        .name()
+        .title()
+        .regex()
+        .ignore_case()
+        .zoom()
+        .target("s0:0.0")
+        .render();
+    assert!(rich.starts_with("find-window -C -N -T -r -i -Z "), "{rich}");
+    assert!(rich.contains("-t "), "{rich}");
+    assert!(rich.contains("s0:0.0"), "{rich}");
+    assert!(rich.ends_with(" pat"), "{rich}");
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn find_window_finishes_unit_ignoring_body() {
+    use super::typed::FindWindow;
+
+    // find-window emits no body in practice; anything pushed is ignored and
+    // the reply is ().
+    let mut cmd = FindWindow::new("findme").target("s0");
+    cmd.push_body_line("s0:0: findme (1 panes) ...");
+    cmd.push_body_line("ignored");
+    let reply = cmd.finish().unwrap();
+    assert_eq!(reply, ());
+}
+
+#[test]
+#[ignore = "requires a live tmux server"]
+#[cfg(feature = "control_mode")]
+fn find_window_live() {
+    use std::process::{Command as StdCommand, Stdio};
+
+    use super::command::{Interest, NoopHandler};
+    use super::session::ControlSession;
+    use super::typed::FindWindow;
+
+    if !tmux_available() {
+        eprintln!("skipping: tmux not installed");
+        return;
+    }
+
+    let sock = format!("tic-fw-{}", std::process::id());
+    let session = format!("s{}", std::process::id());
+    let window_name = format!("findme{}", std::process::id());
+    let created = StdCommand::new("tmux")
+        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .status()
+        .unwrap()
+        .success();
+    assert!(created, "creating session");
+    // A window whose name matches our glob, scoped to this session.
+    let added = StdCommand::new("tmux")
+        .args(["-L", &sock, "new-window", "-t", &session, "-n", &window_name])
+        .status()
+        .unwrap()
+        .success();
+    assert!(added, "adding named window");
+
+    let child = StdCommand::new("tmux")
+        .args(["-L", &sock, "-C", "attach-session", "-t", &session])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
+    // find-window produces no stdout (it enters window mode); a valid search
+    // simply returns Ok(()). Match the window name with a name-only glob.
+    let reply = cs
+        .execute(FindWindow::new(format!("{}*", std::process::id())).name().target(&session))
+        .unwrap();
+    drop(cs);
+    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+
+    assert_eq!(reply, (), "find-window reply is unit (no stdout)");
+}
+
+// --- typed commands: show-buffer ----------------------------------------
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn show_buffer_collects_body() {
+    use super::typed::ShowBuffer;
+
+    // Single-buffer reply: body lines joined with '\n' (like CapturePane).
+    let mut cmd = ShowBuffer::new();
+    cmd.push_body_line("hello");
+    cmd.push_body_line("world");
+    assert_eq!(cmd.finish().unwrap(), "hello\nworld");
+
+    // A single-line buffer has no embedded newline.
+    let mut cmd = ShowBuffer::new();
+    cmd.push_body_line("only line");
+    assert_eq!(cmd.finish().unwrap(), "only line");
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn show_buffer_render_is_stable() {
+    use super::typed::ShowBuffer;
+
+    // Bare show-buffer: most recent buffer.
+    assert_eq!(ShowBuffer::new().render(), "show-buffer");
+    assert!(
+        !ShowBuffer::new().render().contains(" -F"),
+        "show-buffer has no -F"
+    );
+
+    // Named buffer; a spaced name is shell-quoted.
+    let named = ShowBuffer::new().buffer("my buf").render();
+    assert!(named.starts_with("show-buffer -b "), "{named}");
+    assert!(named.contains("'my buf'"), "{named}");
+}
+
+#[test]
+#[ignore = "requires a live tmux server"]
+#[cfg(feature = "control_mode")]
+fn show_buffer_live() {
+    use std::process::{Command as StdCommand, Stdio};
+
+    use super::command::{Interest, NoopHandler, RawCommand};
+    use super::session::ControlSession;
+    use super::typed::ShowBuffer;
+
+    if !tmux_available() {
+        eprintln!("skipping: tmux not installed");
+        return;
+    }
+
+    let sock = format!("tic-sb-{}", std::process::id());
+    let session = format!("s{}", std::process::id());
+    let payload = format!("TICMARK-{}", std::process::id());
+    let created = StdCommand::new("tmux")
+        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .status()
+        .unwrap()
+        .success();
+    assert!(created, "creating session");
+
+    let child = StdCommand::new("tmux")
+        .args(["-L", &sock, "-C", "attach-session", "-t", &session])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
+    // Seed a buffer through the control session so its lifecycle is serialized
+    // ahead of the show-buffer block. Payload has no spaces, so no quoting.
+    let _: Vec<String> = cs
+        .execute(RawCommand::new(format!("set-buffer {payload}")))
+        .unwrap();
+    let contents = cs.execute(ShowBuffer::new()).unwrap();
+    drop(cs);
+    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+
+    assert_eq!(
+        contents, payload,
+        "show-buffer should return the most recent buffer's contents: {contents:?}"
+    );
+}
+
 // --- serde: every reply/event type impls Serialize ----------------------
 
 #[cfg(all(test, feature = "serde"))]
