@@ -95,3 +95,32 @@ jobs:
       - name: Run tests with feature ${{ matrix.versions.feature }}
         run: cargo test --features ${{ matrix.versions.feature }} --no-default-features --verbose
 
+  # Exercises the control-mode feature, which the matrix above never touches:
+  # it builds with --no-default-features, so control_mode (and cmd_alias, serde)
+  # are never compiled there. This job covers the default feature set that real
+  # users get, plus runs the control-mode live tests against a real tmux.
+  control_mode:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y tmux
+
+      - name: tmux version
+        run: tmux -V
+
+      - name: "Build (default features: control_mode + serde + cmd_alias + tmux_stable)"
+        run: cargo build --verbose
+
+      - name: Build the example
+        run: cargo build --example control_mode --verbose
+
+      - name: Lib tests (default features)
+        run: cargo test --lib --verbose
+
+      # The control-mode live tests are #[ignore]d (they need a tmux server);
+      # run that subset against the apt tmux installed above.
+      - name: Control-mode live tests
+        run: cargo test --lib --verbose -- --ignored control_mode
+
