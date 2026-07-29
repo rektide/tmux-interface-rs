@@ -119,3 +119,6 @@ serde = { version = "1", features = ["derive"], optional = true }
 shlex = { version = "1", optional = true }
 thiserror = "2"
 tracing = "0.1"
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
