@@ -207,8 +207,12 @@
 //!
 //! * Modes
 //!     * Default Mode
-//!     * Control Mode ([`control_mode`])
-//!         * (unimplemented, draft)
+//!     * Control Mode ([`control_mode`]) — sans-IO parser, sync
+//!       [`ControlSession`](crate::control_mode::ControlSession) transport, and
+//!       typed commands (`ListPanes`, `ListSessions`, `ListWindows`,
+//!       `ListClients`, `ListBuffers`, `CapturePane`, `ShowOptions`,
+//!       `ListKeys`, `DisplayMessage`). Opt out with `--no-default-features`
+//!       or the `control_mode` feature flag.
 //!     * Copy Mode
 //!         * (unimplemented, draft)
 //!     * Command Mode

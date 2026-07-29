@@ -2,6 +2,26 @@
 
 <!--## tmux_interface vX.X.X-->
 
+## tmux_interface v0.5.0 (unreleased)
+* feature: control mode (`tmux -C`) — a sans-IO line parser/dispatcher, a sync
+  `ControlSession` transport (reader + pump threads over mpsc, FIFO command
+  serialization, type-erased reply wrapping), a `Command`/`Handler`/`Interest`
+  model, and `tracing` instrumentation of the transport lifecycle. Gated behind
+  the `control_mode` feature (on by default); pulls in `bitflags`, `shlex`, and
+  `tracing`.
+* feature: typed control-mode commands — `ListPanes`, `ListSessions`,
+  `ListWindows`, `ListClients`, `ListBuffers`, `CapturePane`, `ShowOptions`,
+  `ListKeys`, `DisplayMessage`, plus a `RawCommand` escape hatch. Each renders
+  a fixed `#{q:...}`/tab/default-output format and parses the `%begin..%end`
+  body into focused reply types.
+* feature: `serde` feature (on by default) deriving `Serialize` on control-mode
+  reply/event types (`Pane`, `Window`, `Session`, `Client`, `Buffer`,
+  `OptionEntry`, `KeyBinding`, `PaneOutput`, `Notification`).
+* refactor: `thiserror::Error` derive replaces the hand-written `Display`/`Error`
+  impls; unit error variants now carry messages instead of rendering empty.
+* fix: `cmd_alias` test assertions now use the `LIST_BUFFERS` constant so they
+  pass under the default (alias-on) feature set.
+
 ## tmux_interface v0.4.0
 * include PR(#22), PR(#23), PR(#24)
 * feature: add tmux 3.5 partial support (cargo features: `tmux_3_5`, `tmux_3_5a`)
