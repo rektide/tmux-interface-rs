@@ -745,3 +745,327 @@ impl Command for ListKeys {
         Ok(self.bindings)
     }
 }
+
+// === show-environment ===================================================
+
+/// One environment variable, as reported by [`ShowEnvironment`]. `value` is
+/// `None` when the variable is **unset** in the queried scope (tmux emits those
+/// as `-NAME`); `Some("")` means the variable is set to an empty string (tmux
+/// emits `NAME=`); `Some(v)` is any other value.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct EnvironmentVar {
+    pub name: String,
+    pub value: Option<String>,
+}
+
+/// `show-environment` as a typed control-mode command. Reply is a list of
+/// [`EnvironmentVar`].
+///
+/// `show-environment` does **not** support `-F`, so this parses the default
+/// output directly. Each line is one of:
+///
+/// - `-NAME` — the variable is unset in this scope; `value` becomes `None`.
+/// - `NAME=value` — the variable is set; the line is split on the **first**
+///   `=` only, so values may contain `=` (e.g. `EQ=a=b=c`) and spaces
+///   (e.g. `FOO=bar baz`). `NAME=` (no value) yields `Some("")`.
+///
+/// Scope flags select which environment is queried:
+/// [`global`](ShowEnvironment::global) (`-g`) for the global environment,
+/// [`target`](ShowEnvironment::target) (`-t`) for a specific session (the
+/// default is the attached session).
+///
+/// The `-s` (shell-output) flag is intentionally **not** exposed: it changes
+/// the output to `NAME="value"; export NAME;` / `unset NAME;`, a different
+/// shape than the `name=value` parser above expects.
+#[derive(Default)]
+pub struct ShowEnvironment {
+    target: Option<String>,
+    global: bool,
+    hidden: bool,
+    variable: Option<String>,
+    entries: Vec<EnvironmentVar>,
+}
+
+impl ShowEnvironment {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Target session (`-t`). If omitted, defaults to the attached session.
+    pub fn target(mut self, target: impl Into<String>) -> Self {
+        self.target = Some(target.into());
+        self
+    }
+    /// `-g`: query the global environment instead of a session's.
+    pub fn global(mut self) -> Self {
+        self.global = true;
+        self
+    }
+    /// `-h`: include hidden variables (otherwise hidden ones are skipped, or
+    /// with `-h` only hidden ones are shown).
+    pub fn hidden(mut self) -> Self {
+        self.hidden = true;
+        self
+    }
+    /// Show only a single named variable (the optional positional). When set,
+    /// the reply has at most one entry; an unknown variable becomes a `%error`
+    /// block at the session level rather than an empty reply.
+    pub fn variable(mut self, variable: impl Into<String>) -> Self {
+        self.variable = Some(variable.into());
+        self
+    }
+}
+
+impl Command for ShowEnvironment {
+    type Reply = Vec<EnvironmentVar>;
+    fn render(&self) -> String {
+        let mut s = String::from("show-environment");
+        if self.global {
+            s.push_str(" -g");
+        }
+        if self.hidden {
+            s.push_str(" -h");
+        }
+        if let Some(t) = self.target.as_ref() {
+            s.push_str(&format!(" -t {}", shell_quote(t)));
+        }
+        if let Some(v) = self.variable.as_ref() {
+            s.push_str(&format!(" {}", shell_quote(v)));
+        }
+        s
+    }
+    fn push_body_line(&mut self, line: &str) {
+        // Unset variables are emitted as `-NAME` (leading dash, no `=`).
+        if let Some(name) = line.strip_prefix('-') {
+            // Guard against a value that happens to start with `-`: only treat
+            // this as unset when there is no `=` separating name and value.
+            if !name.contains('=') {
+                self.entries.push(EnvironmentVar {
+                    name: name.to_string(),
+                    value: None,
+                });
+                return;
+            }
+        }
+        // Set variable: split on the FIRST `=` so values may contain `=`.
+        if let Some((name, value)) = line.split_once('=') {
+            self.entries.push(EnvironmentVar {
+                name: name.to_string(),
+                value: Some(value.to_string()),
+            });
+        }
+        // Lines without `=` and without a leading `-` are ignored (malformed).
+    }
+    fn finish(self) -> Result<Vec<EnvironmentVar>, Error> {
+        Ok(self.entries)
+    }
+}
+
+// === show-hooks =========================================================
+
+/// One hook, as reported by [`ShowHooks`]. `scope` is filled in at `finish`
+/// time from the scope flags you set on the builder. Hooks are array-backed
+/// options, so a hook with one command comes back as `name[0]` (the index is
+/// kept verbatim in `name`, matching [`OptionEntry`]'s treatment of array
+/// options); a hook with no command attached comes back as just `name` with an
+/// empty `command`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct HookEntry {
+    pub scope: String,
+    pub name: String,
+    pub command: String,
+}
+
+/// `show-hooks` as a typed control-mode command (tmux ^2.2+). Reply is a list
+/// of [`HookEntry`].
+///
+/// `show-hooks` does **not** support `-F`; it is implemented atop the same
+/// machinery as `show-options` and shares that output shape — `name command`,
+/// shell-quoted by tmux when the command contains spaces. So the whole line is
+/// run through `shlex::split`: field 0 is the hook name (which for an attached
+/// command carries an array index, e.g. `alert-activity[0]`) and the remaining
+/// fields re-joined with a single space are the unquoted command. A hook with
+/// no command attached prints only its name, yielding an empty `command`.
+///
+/// Scope flags select which hook table is queried:
+/// [`global`](ShowHooks::global) (`-g`), [`window`](ShowHooks::window) (`-w`),
+/// [`pane`](ShowHooks::pane) (`-p`); the default is the session scope. The
+/// target (`-t`) is a *pane* target for show-hooks.
+#[derive(Default)]
+pub struct ShowHooks {
+    target: Option<String>,
+    global: bool,
+    pane: bool,
+    window: bool,
+    hook: Option<String>,
+    hooks: Vec<HookEntry>,
+}
+
+impl ShowHooks {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Target pane (`-t`). show-hooks resolves targets as panes, so a session
+    /// name resolves to its active pane.
+    pub fn target(mut self, target: impl Into<String>) -> Self {
+        self.target = Some(target.into());
+        self
+    }
+    /// `-g`: global hooks.
+    pub fn global(mut self) -> Self {
+        self.global = true;
+        self
+    }
+    /// `-p`: pane hooks.
+    pub fn pane(mut self) -> Self {
+        self.pane = true;
+        self
+    }
+    /// `-w`: window hooks.
+    pub fn window(mut self) -> Self {
+        self.window = true;
+        self
+    }
+    /// Show only a single named hook (the optional positional).
+    pub fn hook(mut self, hook: impl Into<String>) -> Self {
+        self.hook = Some(hook.into());
+        self
+    }
+
+    /// Human-readable scope label for the flags currently set. Drives the
+    /// `scope` field stamped onto each [`HookEntry`] at `finish`.
+    fn scope_label(&self) -> &'static str {
+        if self.global {
+            "global"
+        } else if self.pane {
+            "pane"
+        } else if self.window {
+            "window"
+        } else {
+            "session"
+        }
+    }
+}
+
+impl Command for ShowHooks {
+    type Reply = Vec<HookEntry>;
+    fn render(&self) -> String {
+        let mut s = String::from("show-hooks");
+        if self.global {
+            s.push_str(" -g");
+        }
+        if self.pane {
+            s.push_str(" -p");
+        }
+        if self.window {
+            s.push_str(" -w");
+        }
+        if let Some(t) = self.target.as_ref() {
+            s.push_str(&format!(" -t {}", shell_quote(t)));
+        }
+        if let Some(h) = self.hook.as_ref() {
+            s.push_str(&format!(" {}", shell_quote(h)));
+        }
+        s
+    }
+    fn push_body_line(&mut self, line: &str) {
+        // `name command` — command is shell-quoted by tmux when it has spaces.
+        // Hooks with no command attached print only their name.
+        let Some(fields) = shlex::split(line) else {
+            return;
+        };
+        if fields.is_empty() {
+            return;
+        }
+        let name = fields[0].clone();
+        let command = fields[1..].join(" ");
+        self.hooks.push(HookEntry {
+            scope: String::new(),
+            name,
+            command,
+        });
+    }
+    fn finish(mut self) -> Result<Vec<HookEntry>, Error> {
+        let scope = self.scope_label();
+        for hook in &mut self.hooks {
+            hook.scope = scope.to_string();
+        }
+        Ok(self.hooks)
+    }
+}
+
+// === list-commands ======================================================
+
+/// One tmux command, as reported by [`ListCommands`]. `alias` and `usage` may
+/// both be empty: for example `kill-server` has no alias and no usage
+/// arguments, and several commands omit one or the other.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct CommandInfo {
+    pub name: String,
+    pub alias: String,
+    pub usage: String,
+}
+
+/// `list-commands` as a typed control-mode command. Reply is a list of
+/// [`CommandInfo`].
+///
+/// `list-commands` does support `-F`, but only when the format string is
+/// **quoted** on the command line: tmux's control-mode argument parser drops
+/// the value of an unquoted `-F #{…}` (it reports `%error parse error: -F
+/// expects an argument`), so the format is always wrapped in double quotes
+/// here, matching every other `-F` command in this module. The format uses
+/// tmux's `command_list_*` variables (see tmux's `cmd-list-commands.c`)
+/// joined with **tab** separators rather than `#{q:}`+space: both `alias` and
+/// `usage` can legitimately be empty, and `#{q:}` does not quote empty values,
+/// which would collapse space-delimited fields under `shlex::split`. Tabs never
+/// appear in tmux command names, aliases, or usage strings, so this is safe.
+#[derive(Default)]
+pub struct ListCommands {
+    command: Option<String>,
+    commands: Vec<CommandInfo>,
+}
+
+const LIST_COMMANDS_FMT: &str =
+    "#{command_list_name}\t#{command_list_alias}\t#{command_list_usage}";
+
+impl ListCommands {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Restrict to a single command by name (the optional positional). When
+    /// set, the reply has at most one entry.
+    pub fn command(mut self, command: impl Into<String>) -> Self {
+        self.command = Some(command.into());
+        self
+    }
+}
+
+impl Command for ListCommands {
+    type Reply = Vec<CommandInfo>;
+    fn render(&self) -> String {
+        let mut s = String::from("list-commands -F \"");
+        s.push_str(LIST_COMMANDS_FMT);
+        s.push('"');
+        if let Some(c) = self.command.as_ref() {
+            s.push_str(&format!(" {}", shell_quote(c)));
+        }
+        s
+    }
+    fn push_body_line(&mut self, line: &str) {
+        // Tab-separated: preserves empty alias/usage alignment.
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.is_empty() {
+            return;
+        }
+        self.commands.push(CommandInfo {
+            name: fields[0].to_string(),
+            alias: fields.get(1).map(|s| s.to_string()).unwrap_or_default(),
+            usage: fields.get(2).map(|s| s.to_string()).unwrap_or_default(),
+        });
+    }
+    fn finish(self) -> Result<Vec<CommandInfo>, Error> {
+        Ok(self.commands)
+    }
+}

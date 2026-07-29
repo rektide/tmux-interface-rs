@@ -1091,13 +1091,350 @@ fn list_keys_live() {
     );
 }
 
+// --- typed commands: show-environment -----------------------------------
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn show_environment_parses_set_unset_and_empty() {
+    use super::typed::ShowEnvironment;
+
+    let mut cmd = ShowEnvironment::new();
+    cmd.push_body_line("FOO=bar baz"); // spaced value
+    cmd.push_body_line("EMPTY="); // empty string value
+    cmd.push_body_line("EQ=a=b=c"); // value contains '='
+    cmd.push_body_line("-DISPLAY"); // unset
+    let env = cmd.finish().unwrap();
+    assert_eq!(env.len(), 4);
+    assert_eq!(env[0].name, "FOO");
+    assert_eq!(env[0].value.as_deref(), Some("bar baz"));
+    assert_eq!(env[1].name, "EMPTY");
+    assert_eq!(env[1].value.as_deref(), Some("")); // set-but-empty, not unset
+    assert_eq!(env[2].name, "EQ");
+    assert_eq!(env[2].value.as_deref(), Some("a=b=c"));
+    assert_eq!(env[3].name, "DISPLAY");
+    assert_eq!(env[3].value, None); // unset
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn show_environment_render_is_stable() {
+    use super::typed::ShowEnvironment;
+
+    // show-environment has no -F.
+    let rendered = ShowEnvironment::new().global().render();
+    assert_eq!(rendered, "show-environment -g");
+    assert!(!rendered.contains(" -F"), "show-environment has no -F: {rendered}");
+
+    let rich = ShowEnvironment::new()
+        .target("my-session")
+        .hidden()
+        .variable("FOO")
+        .render();
+    assert!(rich.starts_with("show-environment "), "{rich}");
+    for flag in [" -h", " -t "] {
+        assert!(rich.contains(flag), "missing {flag:?}: {rich}");
+    }
+    assert!(!rich.contains(" -F"), "no -F: {rich}");
+}
+
+#[test]
+#[ignore = "requires a live tmux server"]
+#[cfg(feature = "control_mode")]
+fn show_environment_live() {
+    use std::process::{Command as StdCommand, Stdio};
+
+    use super::command::{Interest, NoopHandler};
+    use super::session::ControlSession;
+    use super::typed::ShowEnvironment;
+
+    if !tmux_available() {
+        eprintln!("skipping: tmux not installed");
+        return;
+    }
+
+    let sock = format!("tic-se-{}", std::process::id());
+    let session = format!("s{}", std::process::id());
+    let created = StdCommand::new("tmux")
+        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .status()
+        .unwrap()
+        .success();
+    assert!(created, "creating session");
+    // Seed three session env vars: spaced value, empty value, and a value with
+    // an embedded '=' (which must round-trip through the first-'=' split).
+    let spaced = format!("v{}", std::process::id());
+    for (k, v) in [("TIC_SPACED", spaced.as_str()), ("TIC_EMPTY", ""), ("TIC_EQ", "x=y")] {
+        let set = StdCommand::new("tmux")
+            .args(["-L", &sock, "set-environment", "-t", &session, k, v])
+            .status()
+            .unwrap()
+            .success();
+        assert!(set, "setting {k}");
+    }
+
+    let child = StdCommand::new("tmux")
+        .args(["-L", &sock, "-C", "attach-session", "-t", &session])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
+    let env = cs
+        .execute(ShowEnvironment::new().target(&session).variable("TIC_SPACED"))
+        .unwrap();
+    drop(cs);
+    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+
+    assert_eq!(env.len(), 1, "single-variable query: {env:?}");
+    assert_eq!(env[0].name, "TIC_SPACED");
+    assert_eq!(env[0].value.as_deref(), Some(spaced.as_str()));
+}
+
+// --- typed commands: show-hooks -----------------------------------------
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn show_hooks_parses_command_and_bare() {
+    use super::typed::ShowHooks;
+
+    let mut cmd = ShowHooks::new().global();
+    // Hook with a command: name carries the array index, value is shell-quoted.
+    cmd.push_body_line("alert-activity[0] display-message \"got activity\"");
+    // Hook with no command attached: bare name, empty command.
+    cmd.push_body_line("after-bind-key");
+    let hooks = cmd.finish().unwrap();
+    assert_eq!(hooks.len(), 2);
+    assert_eq!(hooks[0].name, "alert-activity[0]");
+    assert_eq!(hooks[0].command, "display-message got activity");
+    assert_eq!(hooks[0].scope, "global");
+    assert_eq!(hooks[1].name, "after-bind-key");
+    assert_eq!(hooks[1].command, "");
+    assert_eq!(hooks[1].scope, "global");
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn show_hooks_stamps_scope_at_finish() {
+    use super::typed::ShowHooks;
+
+    let mut cmd = ShowHooks::new().window();
+    cmd.push_body_line("pane-focus-in");
+    assert_eq!(cmd.finish().unwrap()[0].scope, "window");
+
+    let mut cmd = ShowHooks::new().pane();
+    cmd.push_body_line("pane-focus-in");
+    assert_eq!(cmd.finish().unwrap()[0].scope, "pane");
+
+    // default (no scope flag) is session
+    let mut cmd = ShowHooks::new();
+    cmd.push_body_line("pane-focus-in");
+    assert_eq!(cmd.finish().unwrap()[0].scope, "session");
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn show_hooks_render_is_stable() {
+    use super::typed::ShowHooks;
+
+    // show-hooks has no -F.
+    let rendered = ShowHooks::new().global().render();
+    assert_eq!(rendered, "show-hooks -g");
+    assert!(!rendered.contains(" -F"), "show-hooks has no -F: {rendered}");
+
+    let rich = ShowHooks::new().window().target("s0:0.0").hook("alert-activity").render();
+    assert!(rich.starts_with("show-hooks "), "{rich}");
+    for flag in [" -w", " -t "] {
+        assert!(rich.contains(flag), "missing {flag:?}: {rich}");
+    }
+    assert!(!rich.contains(" -F"), "no -F: {rich}");
+}
+
+#[test]
+#[ignore = "requires a live tmux server"]
+#[cfg(feature = "control_mode")]
+fn show_hooks_live() {
+    use std::process::{Command as StdCommand, Stdio};
+
+    use super::command::{Interest, NoopHandler};
+    use super::session::ControlSession;
+    use super::typed::ShowHooks;
+
+    if !tmux_available() {
+        eprintln!("skipping: tmux not installed");
+        return;
+    }
+
+    let sock = format!("tic-sh-{}", std::process::id());
+    let session = format!("s{}", std::process::id());
+    let mark = format!("TICMARK{}", std::process::id());
+    let created = StdCommand::new("tmux")
+        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .status()
+        .unwrap()
+        .success();
+    assert!(created, "creating session");
+    // Set a global hook with a recognizable command so it appears in show-hooks.
+    // set-hook takes exactly two positionals (hook + command), so the command
+    // must be a single arg, not split across argv.
+    let hook_cmd = format!("display-message {}", mark);
+    let set = StdCommand::new("tmux")
+        .args(["-L", &sock, "set-hook", "-g", "alert-activity", &hook_cmd])
+        .status()
+        .unwrap()
+        .success();
+    assert!(set, "setting global hook");
+
+    let child = StdCommand::new("tmux")
+        .args(["-L", &sock, "-C", "attach-session", "-t", &session])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
+    let hooks = cs.execute(ShowHooks::new().global()).unwrap();
+    drop(cs);
+    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+
+    assert!(!hooks.is_empty(), "expected global hooks: {hooks:?}");
+    assert!(
+        hooks.iter().all(|h| h.scope == "global"),
+        "scope must be stamped: {hooks:?}"
+    );
+    // The hook we set comes back as alert-activity[0] with our mark in the command.
+    let ours = hooks.iter().find(|h| h.name.starts_with("alert-activity"));
+    assert!(ours.is_some(), "alert-activity hook should be present: {hooks:?}");
+    let ours = ours.unwrap();
+    assert!(
+        ours.command.contains(&mark),
+        "hook command should carry our mark {:?}: {hooks:?}",
+        mark
+    );
+}
+
+// --- typed commands: list-commands --------------------------------------
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_commands_parses_name_alias_usage() {
+    use super::typed::ListCommands;
+
+    // Tab-separated; typical row with alias and usage.
+    let line = "attach-session\tattach\t[-dErx] [-c working-directory] [-t target-session]";
+    let mut cmd = ListCommands::new();
+    cmd.push_body_line(line);
+    let cmds = cmd.finish().unwrap();
+    assert_eq!(cmds.len(), 1);
+    let c = &cmds[0];
+    assert_eq!(c.name, "attach-session");
+    assert_eq!(c.alias, "attach");
+    assert_eq!(c.usage, "[-dErx] [-c working-directory] [-t target-session]");
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_commands_parses_empty_alias_and_usage() {
+    use super::typed::ListCommands;
+
+    // kill-server has neither alias nor usage arguments → two empty fields.
+    // Tab separator keeps alignment; space+shlex would collapse them.
+    let mut cmd = ListCommands::new();
+    cmd.push_body_line("kill-server\t\t");
+    cmd.push_body_line("list-commands\tlscm\t[-F format] [command]");
+    let cmds = cmd.finish().unwrap();
+    assert_eq!(cmds.len(), 2);
+    assert_eq!(cmds[0].name, "kill-server");
+    assert_eq!(cmds[0].alias, "");
+    assert_eq!(cmds[0].usage, "");
+    assert_eq!(cmds[1].name, "list-commands");
+    assert_eq!(cmds[1].alias, "lscm");
+    assert_eq!(cmds[1].usage, "[-F format] [command]");
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn list_commands_render_is_stable() {
+    use super::typed::ListCommands;
+
+    let rendered = ListCommands::new().render();
+    assert!(rendered.starts_with("list-commands -F "), "{rendered}");
+    // The format MUST be quoted (unquoted -F #{…} is rejected by tmux's
+    // control-mode argument parser) and tab-separated.
+    assert!(rendered.contains("\"#{command_list_name}"), "format must be quoted: {rendered}");
+    assert!(rendered.contains('\t'), "expected tab separator: {rendered}");
+
+    let one = ListCommands::new().command("attach-session").render();
+    assert!(one.contains("attach-session"), "{one}");
+}
+
+#[test]
+#[ignore = "requires a live tmux server"]
+#[cfg(feature = "control_mode")]
+fn list_commands_live() {
+    use std::process::{Command as StdCommand, Stdio};
+
+    use super::command::{Interest, NoopHandler};
+    use super::session::ControlSession;
+    use super::typed::ListCommands;
+
+    if !tmux_available() {
+        eprintln!("skipping: tmux not installed");
+        return;
+    }
+
+    let sock = format!("tic-lcm-{}", std::process::id());
+    let session = format!("s{}", std::process::id());
+    let created = StdCommand::new("tmux")
+        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .status()
+        .unwrap()
+        .success();
+    assert!(created, "creating session");
+
+    let child = StdCommand::new("tmux")
+        .args(["-L", &sock, "-C", "attach-session", "-t", &session])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
+    let cmds = cs.execute(ListCommands::new()).unwrap();
+    // And a filtered single-command query, to exercise the positional.
+    let one = cs.execute(ListCommands::new().command("list-commands")).unwrap();
+    drop(cs);
+    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+
+    assert!(!cmds.is_empty(), "expected tmux commands: {cmds:?}");
+    // list-commands itself should be in the full listing.
+    assert!(
+        cmds.iter().any(|c| c.name == "list-commands"),
+        "list-commands should be listed: {cmds:?}"
+    );
+    // A command with no alias (kill-server) round-trips with an empty alias.
+    let kill = cmds.iter().find(|c| c.name == "kill-server");
+    assert!(kill.is_some(), "kill-server should be listed: {cmds:?}");
+    assert_eq!(kill.unwrap().alias, "");
+
+    assert_eq!(one.len(), 1, "filtered query: {one:?}");
+    assert_eq!(one[0].name, "list-commands");
+    assert_eq!(one[0].alias, "lscm");
+}
+
 // --- serde: every reply/event type impls Serialize ----------------------
 
 #[cfg(all(test, feature = "serde"))]
 mod serialize_bound {
     use super::super::notification::Notification;
     use super::super::output::PaneOutput;
-    use super::super::typed::{Buffer, Client, KeyBinding, OptionEntry, Pane, Session, Window};
+    use super::super::typed::{
+        Buffer, Client, CommandInfo, EnvironmentVar, HookEntry, KeyBinding, OptionEntry, Pane,
+        Session, Window,
+    };
 
     // Compile-time proof: if any reply/event type loses its Serialize derive
     // (or a new one is added without it), this stops compiling.
@@ -1112,6 +1449,9 @@ mod serialize_bound {
         _assert_serialize::<Buffer>();
         _assert_serialize::<OptionEntry>();
         _assert_serialize::<KeyBinding>();
+        _assert_serialize::<EnvironmentVar>();
+        _assert_serialize::<HookEntry>();
+        _assert_serialize::<CommandInfo>();
         _assert_serialize::<PaneOutput>();
         _assert_serialize::<Notification>();
     }
