@@ -41,6 +41,7 @@
 // ```
 #[test]
 fn tmux() {
+    use crate::commands::constants::LIST_BUFFERS;
     use crate::ListBuffers;
     use crate::Tmux;
     use std::borrow::Cow;
@@ -170,7 +171,7 @@ fn tmux() {
     #[cfg(feature = "tmux_3_2")]
     v.extend_from_slice(&["-T", "5"]);
     #[cfg(feature = "tmux_0_8")]
-    v.push("list-buffers");
+    v.push(LIST_BUFFERS);
     let v: Vec<Cow<str>> = v.into_iter().map(|a| a.into()).collect();
 
     let tmux = tmux.build().to_vec();

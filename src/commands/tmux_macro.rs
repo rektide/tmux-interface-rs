@@ -281,6 +281,7 @@ macro_rules! tmux {
 
 #[test]
 fn tmux_macro() {
+    use crate::commands::constants::LIST_BUFFERS;
     use crate::ListBuffers;
     use std::borrow::Cow;
 
@@ -423,7 +424,7 @@ fn tmux_macro() {
     #[cfg(feature = "tmux_3_2")]
     s.extend_from_slice(&["-T", "5"]);
     #[cfg(feature = "tmux_0_8")]
-    s.push("list-buffers");
+    s.push(LIST_BUFFERS);
     let s: Vec<Cow<str>> = s.into_iter().map(|a| a.into()).collect();
     let tmux = tmux.build().to_vec();
 
