@@ -4,3 +4,4 @@ Cargo.lock
 *.log
 TODO.md
 *.code-workspace
+.test-agent/
