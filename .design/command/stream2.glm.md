@@ -1,784 +1,515 @@
 ---
-type: Design proposal
-title: Streams with a registry — integrated pump, system-resolved decoders, subscriptions as a first-class concept
-description: Forward-looking streaming architecture built around a single-threaded registry that routes every line, resolves decoders from intent (never exposed to the caller), manages query/slot and subscription lifecycles, and makes the invalid states of the streaming world unrepresentable. Synthesizes the Invocation encoder, parser-off-command, and schema source-of-truth from the prior wave into one integrated pump surface.
+type: Design architecture
+title: The session is a registry — an integrated, handle-centric architecture
+description: A forward-looking architecture for tmux-interface-control in which the pump is built-in, the session owns a single internal Registry that holds everything in flight (the in-flight query slot, the subscription table, the live object map, and the session lifecycle), and consumers declare intent (a query type, a schema, a watch) and receive typed handles — never decoders. Integration moves from the call site into the registry. The design is specified as a catalog of invalid states made unrepresentable at the registry boundary, with the mechanism that forbids each. Streaming is first-class and load-bearing; the schema couples format and decoder; events are object-scoped subscriptions; backpressure is per-subscription and never corrupts the authoritative model. This is the direction the command-architecture wave was missing, and the layer its type work feeds.
 resource: .design/command/stream2.glm.md
-tags: [architecture, streaming, registry, transport, subscriptions, decoding, control-mode, object-identity, backpressure, cancellation]
+tags: [architecture, registry, streaming, events, subscriptions, object-identity, async, backpressure, invalid-states, schema]
 status: draft
 generated: { by: ai:glm, at: 2026-07-30T00:00:00Z }
 verified: { by: unverified }
 stale_after: 2026-10-30
 sources:
   - id: transport-source
-    title: "Direct reads of the live transport: control_mode/session.rs, control_mode/parser.rs, control_mode/command.rs, control_mode/typed.rs"
+    title: "Direct reads of the live transport: control_mode/session.rs, control_mode/parser.rs, control_mode/command.rs"
     author: ai:glm
-  - id: prior-wave
-    title: "Prior proposals in this directory (proposal.glm.md, proposal2.*.md, proposal2-syn.glm.md, stream.md)"
-    author: ai:glm + ai:deepseek-v4-pro + ai:gpt-5-6-terra + ai:m3
+  - id: stream-concern
+    title: ".design/command/stream.md — the batching-boundary finding this builds on"
+    author: ai:glm
+  - id: discussion
+    title: "Session discussion: built-in pump, system-resolved decoders, invalid-states-unrepresentable, the registry"
+    author: human:rektide + ai:glm
 ---
 
-# Streams with a registry
+# The session is a registry — an integrated, handle-centric architecture
 
-A second-round streaming design, written after `stream.md` identified that the
-pump already streams — the API just batched it — and after discussion settled
-on three commitments the prior surface did not satisfy:
+A forward-looking architecture for `tmux-interface-control`. This is a
+**direction**, written to be built, not a survey. It commits to one shape and
+marks its open questions, rather than hedging into options.
 
-1. **the pump is built-in** — consumers do not pick reply decoders;
-2. **an in-flight registry** routes every line, resolves decoders from intent,
-   and manages the subscription ledger — the routing table the streaming world
-   requires anyway;
-3. **invalid states unrepresentable** — at the registry layer, where the
-   streaming/lifecycle invariants live, not at the compile-time-`-F` layer that
-   schema-coupling already dissolves.
+The thesis, in one line:
 
-This doc is a **direction**, not a spec. Names and bounds are illustrative;
-the responsibilities and invariants are the commitment.
+> **A control session is not a connection you send commands down and read
+> replies from. It is a registry of everything in flight — queries,
+> subscriptions, live objects — and the consumer's only job is to declare intent
+> and hold the handle the registry hands back.**
 
-**Provenance:** `[src]` claims verified against source this session. `[inf]`
-claims are design projection.
+Everything in this doc is downstream of that reframe. The prior wave refactored
+the *types* of commands and replies; this doc is about the *runtime* that serves
+them. The two are not in competition: the wave's query/schema/invocation work is
+the **intent layer**; this registry is the **execution and lifecycle layer** that
+turns intent into a streaming system.
 
----
-
-## 1. What's fixed, what the registry is for
-
-### 1.1 Protocol-forced constraints `[src]`
-
-| constraint | implication |
-|---|---|
-| tmux has no request-id in the control protocol | replies cannot be correlated by token; correlation is positional |
-| tmux processes commands serially | one query in flight at a time; pipelining gains nothing on the server side |
-| replies arrive in send order | FIFO rendezvous is the *only* available mechanism |
-
-These are immutable. They force exactly one in-flight query slot and FIFO
-response ordering. What they do **not** force — and what the current API chose
-— is batching reply rows until `%end`, exiling events to a single side-channel
-callback, and refusing object-scoped subscriptions. Those are the design choices
-this direction changes.
-
-### 1.2 What the registry does
-
-The registry is **single-threaded, owned by the pump**, and communicates with
-consumers via channels — the proven pattern from `[src session.rs:146-319]`.
-Consumers never touch it directly. It has four responsibilities:
-
-1. **Route every line** — body line → in-flight query's decoder; event line →
-   matching subscriptions; startup drain line → discard. One dispatch decision
-   per line, no ambiguity.
-2. **Resolve decoders** — given a query's declared intent (type or schema),
-   construct the correct decoder internally. Consumers never see decoder types.
-3. **Manage the in-flight slot** — exactly one active query at a time (protocol
-   forced), with a pending queue (caller convenience), FIFO service.
-4. **Manage the subscription ledger** — add/remove subscriptions by filter;
-   route events to all matching subscriptions.
-
-These are not extra machinery. The pump *already* dispatches lines (the
-`parser.pump_line` switch, `[src parser.rs:69-115]`), already manages an
-in-flight slot (`[src parser.rs:30: inflight: Option<Box<dyn BodySink>>]`),
-and already queues jobs (`[src session.rs:201: pending: VecDeque<Msg>]`).
-The registry is a **consolidation of three existing, manually-coordinated
-concerns into one structure**, with subscriptions added as the fourth.
+**Provenance:** claims about the existing transport are verified against source
+(`[src]`). The architecture is `[inf]` — design, not fact.
 
 ---
 
-## 2. The registry structure `[inf]`
+## 1. The thesis
 
-Single-threaded; owned by the pump. No locks, no atomics. Consumer safety comes
-from channels — each consumer holds a receiver; the pump holds the matching
-sender. This is the pattern the current code already uses.
+The current code and every prior proposal share one assumption: the session is a
+transport — you send a command, you block, you get a reply. The wave made that
+transport's *types* better. But the actual goal — **interface control** — is a
+reactive, event-driven, stream-shaped problem, and a transport-shaped session
+can never serve it without a second rewrite.
 
-```rust
-struct Registry {
-    /// The currently-streaming query and its decoder (at most one).
-    inflight: Option<InflightQuery>,
+The reframe: **the session owns a single internal `Registry`** that is the
+authoritative ledger of all in-flight work:
 
-    /// Queries that arrived while a query was in flight. Served FIFO.
-    pending: VecDeque<PendingQuery>,
+- the **in-flight query slot** (one, protocol-forced) and its decoder;
+- the **subscription table** (N subscriptions, object-scoped, backpressured);
+- the **live object map** (panes / windows / sessions, folded from snapshots and
+  deltas);
+- the **session lifecycle** (attaching → live → tearing-down → dead).
 
-    /// Active subscriptions: filter + channel sender. Dropping the receiver
-    /// signals the pump to remove the entry (done via a separate tombstone
-    /// message or by checking closed senders periodically).
-    subscriptions: Vec<ActiveSubscription>,
+The consumer **never** constructs or selects a decoder, never composes a spec
+with a parser at a call site, never picks a codec. The consumer declares *intent*
+— a typed query (`query::Panes`), a schema (`PaneSchema::fields(&[…])`), or a
+watch (`observe_pane("%5")`) — and the registry resolves the mechanism: the
+codec, the decoder, the routing, the backpressure, the lifecycle. The consumer
+receives a **typed handle** (`StreamHandle<Pane>`, `SubHandle<Event>`,
+`PaneHandle`) and holds it. That is the entire integration surface.
 
-    /// Handle to tmux stdin for writing rendered invocations.
-    stdin: Box<dyn Write + Send>,
-}
-```
+### 1.1 Integration moves from the call site into the registry
 
-### 2.1 Inflight query shape
+This is the fork that decides everything, stated plainly:
 
-```rust
-struct InflightQuery {
-    /// Channel to the consumer. Each completed row is sent here.
-    row_tx: Sender<StreamItem<Row>>,
-    /// The decoder driving this query. Accumulates parse state.
-    decoder: Box<dyn RowDecoder>,
-}
+| where the decoder pairing happens | camp | consequence |
+|---|---|---|
+| **the call site** (consumer composes spec × decoder) | deepseek | maximal flexibility; maximal invalid pairings |
+| **the trait / associated type** (query carries decoder) | glm2, gpt | safe-ish, but the consumer still names the decoder transitively |
+| **the registry** (system resolves from intent) | **this design** | no pairing surface exists; the invalid pairing is unrepresentable |
 
-struct PendingQuery {
-    /// The rendered invocation, ready to write when the slot opens.
-    invocation: Invocation,
-    /// Same decoder factory + channel; constructed now, driven later.
-    inner: InflightQuery,
-}
-```
+The third row is the point. DeepSeek's flexibility — "any decoder for any spec"
+— *is* the invalid state. The consumer can pair a `list-panes` invocation with a
+`PanePidDecoder` and the type system shrugs. Bolting on associated types to
+recover safety is fighting that design's grain. The registry model removes the
+pairing surface entirely: there is no API where a caller marries a decoder to an
+invocation, so there is no invalid pairing to represent. **Integration is
+preserved, but it happens inside the system, giving the consumer handles instead
+of components.**
 
-### 2.2 Subscription shape
-
-```rust
-struct ActiveSubscription {
-    /// Decides whether this event line matches this subscription.
-    filter: SubscriptionFilter,
-    /// Channel to the consumer. Dropping the receiver eventually removes this entry.
-    event_tx: Sender<StreamItem<Event>>,
-}
-
-struct SubscriptionFilter {
-    /// Kind bitmask (like today's NotificationSet), but also object-id filtering.
-    kinds: EventKindSet,
-    /// If set, only match events referencing this pane/window/session id.
-    object_id: Option<ObjectId>,
-}
-```
-
-This is the first new structure relative to today: the current `Interest` is a
-kind-bitmask only (`[src command.rs:84-91]`); there is no per-object filter. The
-watch scenario (pane output, layout changes, lifecycle tracking) requires
-object-scoped filters. The `object_id` field on `SubscriptionFilter` provides
-this while staying simple (a single optional id; no regex, no wildcard — the
-common cases are "all `%pane-changed`" or "events for `%5`").
-
-### 2.3 Invariants the type system can enforce
-
-These are the invalid states the registry makes **unrepresentable**:
-
-| invariant | how enforced |
-|---|---|
-| at most one in-flight query | `inflight: Option<...>` — the type permits 0 or 1, never 2 |
-| no decoder visible to a consumer | decoder is `Box<dyn RowDecoder>` inside `InflightQuery`, never returned to the caller; the caller sees `StreamItem<Row>` on a channel |
-| no decoder paired with the wrong query type | decoder is constructed by the query's own `create_decoder()` method, called by the registry, matched by construction |
-| a dropped handle cancels its stream | `StreamHandle::drop` sends a cancellation message to the pump; the pump retires the decoder/subscription |
-| a completed query's slot is free before the next starts | `finish()` → `inflight = None` → pop from `pending` → set new `inflight` — strictly sequential, no "finished but leaked" state |
+Crucially, the consumer still *influences* the decoder — transitively, through
+the intent they declare (a query type fixes its schema; a dynamic schema fixes
+its fields). What they cannot do is express an *invalid* pairing. That is the
+whole of "make invalid states unrepresentable" applied where it matters.
 
 ---
 
-## 3. Queries — from intent to stream handle `[inf]`
+## 2. The layered architecture
 
-### 3.1 The consumer's surface
-
-```rust
-impl Session {
-    /// Send a query and return a stream of rows. If a query is already in
-    /// flight the new query is queued (FIFO) and the handle yields rows when
-    /// it reaches the head. The protocol forces at most one query active at a
-    /// time; this surface hides the queueing from the caller.
-    pub fn execute<Q: Query>(&self, q: Q) -> Result<QueryHandle<Q::Row>, Error>;
-}
-```
-
-Three things happen atomically (relative to the pump):
-1. The query's `Invocation` is registered with the registry.
-2. The query's decoder factory is called (internally; the caller never sees it).
-3. A `QueryHandle` wrapping the receiver channel is returned to the consumer.
-
-The consumer pulls:
-
-```rust
-let mut panes: QueryHandle<Pane> = session.execute(query::Panes::new().all())?;
-while let Some(item) = panes.next().await {
-    match item {
-        StreamItem::Row(pane) => { /* one pane, as soon as it's decoded */ },
-        StreamItem::Complete => break,
-        StreamItem::Error(e) => { /* %error block, tmux exit mid-query, etc. */ },
-    }
-}
-```
-
-Wait — can a query error mid-stream? Yes: tmux can emit `%error` instead of
-`%end` (`[src parser.rs:127-133]`), the session can exit (`%exit`), or the pipe
-can EOF. The pump maps these to `StreamItem::Error` and the handle terminates.
-
-### 3.2 The `Query` trait
-
-```rust
-trait Query {
-    /// The row type this query produces. For a fixed schema this is a struct
-    /// (e.g. `Pane`); for a dynamic schema it's a generic `Row` with checked
-    /// field accessors.
-    type Row;
-
-    /// The invocation sent to tmux (encoder applied internally by the pump).
-    fn invocation(&self) -> Invocation;
-
-    /// Construct a fresh decoder. Called by the registry; exposed here only so
-    /// the query type can carry its own decoder knowledge. Consumers never call
-    /// this.
-    fn create_decoder(&self) -> Box<dyn RowDecoder>;
-}
-```
-
-The consumer's `QueryHandle<Pane>` is generic over `Q::Row`. The decoder type
-never appears in the consumer's type signature. This is the separation of
-concerns the prior wave's "factored internally, integrated externally" phrase
-captured — and it is the structural guarantee that the consumer cannot pair the
-wrong decoder with the wrong invocation, because the consumer never sees a
-decoder type.
-
-### 3.3 The `RowDecoder` trait
-
-```rust
-trait RowDecoder: Send {
-    /// Feed one body line (between %begin and %end/%error). Returns `Some(row)`
-    /// when a complete row is assembled; `None` when the line doesn't complete
-    /// a row (most single-line rows return immediately; multi-line accumulators
-    /// like raw output may need several lines).
-    fn push_line(&mut self, line: &str) -> Result<Option<Row>, DecodeError>;
-
-    /// Called at `%end`. The decoder may check invariants (expected row count,
-    /// trailing metadata), then return Ok. Does NOT return accumulated rows —
-    /// those were already sent via `push_line`.
-    fn finish(self) -> Result<(), DecodeError>;
-}
-```
-
-Why `push_line` returns `Option<Row>` rather than accumulating internally and
-returning a `Vec` at `finish`? Because the streaming guarantee is that **rows
-reach the consumer as they are decoded, not at `%end`.** A 1000-pane
-`list-panes` should yield individual pane structs to the consumer as the pump
-reads lines, not park the consumer until all 1000 are in memory. The decoder
-accumulates only enough state to assemble one row; once a row is complete it is
-sent and the accumulator resets.
-
-This is a stricter contract than today's `Command::push_body_line → finish`
-(`[src command.rs:28-32]`), which accumulates everything into a `Vec` and only
-exposes it at `finish()`. The streaming decoder pushes rows eagerly; `finish` is
-a validation step only.
-
-Comparison to today's `BodySink` (`[src command.rs:41-48]`): the `BodySink` is
-type-erased (`take_reply() -> Option<Result<Box<dyn Any+Send>>>`), stashes the
-reply until the pump explicitly calls `take_reply`, and requires the session to
-downcast (`[src session.rs:380-383]`). The streaming decoder replaces the
-stash-then-downcast model with eager row emission through a typed channel — no
-stash, no downcast, no `Any` boxing for rows.
-
-### 3.4 Lifecycle inside the pump
+Four layers, each a deep module, each independently landable. Names are
+illustrative; the responsibilities are the commitment.
 
 ```
-caller          pump/registry           tmux
-  |                 |                     |
-  |--execute(q)---->|                     |
-  |                 |--(queue if busy)    |
-  |                 |--write invocation-->|
-  |                 |                     |--%begin-->
-  |                 |  push_line(line)    |
-  |<--StreamItem(r)-|    => Some(row)     |
-  |                 |  push_line(line)    |
-  |<--StreamItem(r)-|    => Some(row)     |
-  |                 |                     |--%end-->
-  |                 |  finish()           |
-  |<--Complete------|                     |
-  |                 |--(pop next pending) |
+┌─────────────────────────────────────────────────────────┐
+│ 4. Object model   PaneHandle / WindowHandle / SessionHandle│  reactive consumers
+│                   live map: snapshots ⊕ deltas           │  (the destination)
+├─────────────────────────────────────────────────────────┤
+│ 3. Consumer surface   StreamHandle<Row>  SubHandle<Event> │  typed handles
+│                       (the ONLY integration surface)      │  (never decoders)
+├─────────────────────────────────────────────────────────┤
+│ 2. Registry         query slot · subscription table       │  THE BRAIN
+│                     object map · lifecycle · epochs       │  all invariants here
+├─────────────────────────────────────────────────────────┤
+│ 1. Pump (built-in)  owns socket · framing · sans-IO route │  no decoder choice
+├─────────────────────────────────────────────────────────┤
+│ 0. Wire             Invocation + tested encoder           │  (the wave's seam)
+└─────────────────────────────────────────────────────────┘
 ```
 
-Key property: **rows arrive at the consumer as the pump produces them**, not at
-`%end`. The channel is the rendezvous; the pump never blocks waiting to send a
-row (channels are unbounded for reply rows — see §6.3 for the backpressure
-rationale, which is that the reply body is bounded by the query).
+- **Layer 0 — the wire.** The `Invocation` + dedicated, tested control-line
+  encoder. Structured name + ordered arg words, never a joined string. This is
+  the wave's serialization seam, adopted unchanged. Substrate, not subject.
+- **Layer 1 — the pump.** Owns the child process, the socket, the `%begin/%end`
+  framing, and sans-IO line dispatch. Emits every line into the registry. Has
+  **no** decoder-selection authority — it routes by line shape, and the registry
+  owns the rest. Built-in; not a knob.
+- **Layer 2 — the registry.** The subject of this doc. See §3.
+- **Layer 3 — the consumer surface.** Typed handles only. See §4.
+- **Layer 4 — the object model.** The live, reactive view. See §5.
 
-### 3.5 Cancellation
-
-`QueryHandle::drop` sends a cancellation message to the pump. The pump's
-response:
-
-- **If the query is in `pending`**: remove it from the queue. The decoder was
-  never driven; no drain needed.
-- **If the query is `inflight`**: mark the decoder as cancelled. The pump
-  continues to push body lines into it (tmux doesn't know we cancelled), but
-  the decoder discards them. At `%end` the slot is freed normally; the decoder's
-  `finish` is a no-op for a cancelled decoder. Any rows that reached the channel
-  before cancellation are lost (the channel sender is dropped, so they'll error
-  on send — no leak).
-
-RAII: dropping the handle is the cancellation mechanism. No explicit
-`cancel()` call is exposed.
+The reason to name the layers: the wave was stuck at Layers 0–3 of a
+*request/response* mental model. Interface control lives at Layer 4, and Layers
+2–3 are what make 4 possible without a rewrite.
 
 ---
 
-## 4. Subscriptions — the watch world `[inf]`
+## 3. The Registry — the brain
 
-### 4.1 The consumer's surface
+The registry is a single internal struct owned by the session. It holds four
+ledgers, each with an invariant it enforces *by construction*. This is where
+every invalid state in the catalog (§6) is made unrepresentable.
+
+### 3.1 Ledger one — the in-flight query slot
 
 ```rust
-impl Session {
-    /// Subscribe to events matching the filter. Returns a stream that yields
-    /// indefinitely until dropped. No request/reply; purely push.
-    pub fn subscribe(&self, filter: SubscriptionFilter) -> Result<SubHandle<Event>, Error>;
+struct QuerySlot {
+    // The ONE in-flight query. tmux serializes; the protocol has no request-id,
+    // so there can never be a second. (protocol-forced, [src parser.rs:30])
+    inflight: Option<QueryState>,   // Option = single-occupancy, by type
+}
+struct QueryState {
+    epoch: Epoch,                    // generation token; gates delivery
+    decoder: Box<dyn RowDecoder>,    // owned by the slot, NOT the caller
+    reply_tx: Sender<…>,             // the one waiter
 }
 ```
 
-```rust
-// A pane-output watcher (continuous byte stream, object-scoped)
-let watcher: SubHandle<Event> = session.subscribe(
-    SubscriptionFilter {
-        kinds: EventKindSet::OUTPUT,
-        object_id: Some(ObjectId::Pane("%5".into())),
-    }
-)?;
-while let Some(event) = watcher.next().await {
-    match event {
-        Event::Output(bytes) => render(bytes),
-        Event::Pressure { dropped } => warn!("missed {dropped} output events"),
-    }
-}
-// dropping `watcher` unsubscribes
-```
+- **Invariant:** exactly one query in flight. `Option` enforces single-occupancy;
+  there is no representation for "two in flight."
+- **Why the decoder lives here:** the consumer declared a query type; the
+  registry resolved the decoder; the slot owns it for the query's lifetime. The
+  caller never touches it.
+- **Epoch:** each occupancy stamps a generation. Rows are deliverable only to the
+  live epoch. Cancel = retire the decoder and bump the epoch; subsequent body
+  lines are drained-and-discarded by the pump until `%end` frees the slot. A late
+  row can never reach a new consumer, because there is no decoder at an old epoch
+  to route it through.
 
-### 4.2 `SubscriptionFilter` as the sole subscription control
-
-No separate `Interest` struct, no `NotificationSet` bitmask exposed to the
-caller, no all-or-nothing `no-output` toggle. One filter type:
+### 3.2 Ledger two — the subscription table
 
 ```rust
-struct SubscriptionFilter {
-    /// Which event kinds to receive.
-    kinds: EventKindSet,
-    /// If set, only events mentioning this object id.
-    object_id: Option<ObjectId>,
-    /// Backpressure policy for this subscription (output watchers differ from
-    /// lifecycle watchers).
-    backpressure: BackpressurePolicy,
+struct SubTable {
+    subs: HashMap<SubId, SubState>,
 }
-
-enum BackpressurePolicy {
-    /// Unbounded. Used for reply rows and low-volume lifecycle events.
-    Unbounded,
-    /// Bounded, drop oldest when full. Notify the consumer of each batch
-    /// dropped via a `Pressure` event.
-    BoundedDrop { capacity: usize },
+struct SubState {
+    filter: EventFilter,             // by kind AND by object id (affinity)
+    queue: BoundedQueue<Event>,      // per-subscription backpressure
+    epoch: Epoch,
 }
 ```
 
-The call-site picks the policy: output watchers use `BoundedDrop` (output is
-high volume); lifecycle watchers use `Unbounded` (layout/session events are
-infrequent). This replaces `<Interest as Default>::output: false` with a
-conscious per-subscription choice.
+- **Invariant:** an event is delivered only to a `SubId` present in the table at
+  its epoch. Cancellation = remove the `SubId`; the very next dispatch finds no
+  entry and drops the event for that consumer. There is no representation for
+  "deliver to a cancelled subscription."
+- **Affinity:** the filter is object-scoped (`%5`, `@3`, `$1`), not just
+  kind-scoped. This is what the watch scenario needs and today's kind-only
+  `Interest` bitmask (`command.rs:84-91`) cannot express. `[src]`
+- **Backpressure is per-subscription and local.** See §6.3.
 
-### 4.3 Routing inside the pump
+### 3.3 Ledger three — the live object map
 
-On each non-body line, the registry iterates the subscription list. For each
-`ActiveSubscription`, if the filter matches, the event is sent on that
-subscription's channel. If the channel is full (for bounded subscribers), the
-policy is applied: oldest event dropped, and a counter incremented. When the
-counter reaches a threshold, a `Pressure` event is sent on the same channel
-(instead of the dropped event), and the counter resets.
+```rust
+struct ObjectMap {
+    panes: HashMap<PaneId, PaneState>,
+    windows: HashMap<WindowId, WindowState>,
+    sessions: HashMap<SessionId, SessionState>,
+}
+```
 
-The iteration is O(N) for N subscriptions. With at most a few dozen active
-watchers this is fine. If N grows large (hundreds), a secondary index
-(`HashMap<ObjectId, Vec<usize>>`) can be added; that is an optimization, not an
-architecture change.
+The map is the **fold of snapshots (query replies) and deltas (events)** into a
+single authoritative, lossless view of tmux state. This is the CQRS-ish split
+that resolves the backpressure dilemma:
 
-### 4.4 The existing events this subsumes `[src]`
+- The **registry** updates the map from *every* event, losslessly, internally —
+  before and independent of any consumer delivery. The map is the write-model;
+  it never desyncs.
+- **Consumers** subscribe to bounded *read-views* over the event stream. If a
+  consumer's queue overflows, that consumer may miss events, but the map stays
+  correct — and the consumer can always re-sync from it.
 
-Today's `Handler::on_notification` and `Handler::on_output` (`[src command.rs:123-126]`)
-receive all events the `Interest` mask permits, with no per-object filtering, no
-channel isolation, and RAII cancellation. The subscription ledger replaces both
-methods and the `Handler` trait entirely: events are dispatched to specific
-subscription channels by the registry. If no subscription matches an event line,
-it is dropped (no allocation, no decode). This preserves the property from
-today's `Interest` ("`no-output` → parser skips them entirely — no decode, no
-allocation," `[src command.rs:85-88]`) but makes it per-subscription rather than
-global.
+Because the registry owns the model losslessly, consumer backpressure can never
+corrupt the model. (More in §6.3.) The map is **lazy**: it warms from whatever
+queries and events have flowed, and `observe()` triggers a targeted query only
+if the object isn't cached — so a minimal consumer never pays for a
+list-everything. (Eager-full-model is a considered alternative, deferred; see §8.)
+
+### 3.4 Ledger four — the lifecycle
+
+```rust
+enum Lifecycle { Attaching, Live, TearingDown, Dead }
+```
+
+Every operation checks it. `execute` on a `TearingDown` session is refused; a
+`%exit` transitions to `Dead` and fails all outstanding handles with a typed
+`SessionError`. There is no representation for "query against a dead session
+that silently hangs."
 
 ---
 
-## 5. Object identity — `PaneHandle` above subscriptions `[inf]`
+## 4. The consumer surface — handles, not decoders
 
-Subscriptions are the raw mechanism. The watch scenario is better expressed one
-level up: a `PaneHandle` tracks a named pane across its lifetime, provides a
-combined stream of output + lifecycle events, and terminates when the pane
-closes.
+The entire integration surface is three handle types. The consumer holds one of
+these; everything else is internal.
 
 ```rust
-impl Session {
-    /// Observe a pane by id. Returns a handle that yields output bytes and
-    /// lifecycle events until the pane closes. Built atop subscriptions
-    /// internally; implementable without changes to the registry.
-    pub fn observe_pane(&self, pane_id: &str) -> Result<PaneHandle, Error>;
-}
+// A query: declare intent, receive a row-stream. One in flight (protocol), but
+// the consumer meets rows as they arrive — not a batch at %end.
+let mut rows: StreamHandle<Pane> = session.execute(query::Panes::new().all())?;
+while let Some(row) = rows.next().await { … }        // incremental
 
-struct PaneHandle {
-    /// Combined stream of PaneEvents.
-    stream: Receiver<PaneEvent>,
-}
+// A subscription: declare a watch, receive an object-scoped event stream.
+let mut out: SubHandle<PaneOutput> = session.watch_output("%5")?;
+while let Some(bytes) = out.next().await { … }       // indefinite
 
-enum PaneEvent {
-    Output(Vec<u8>),
-    ModeChanged,
-    Closed,
-    // ...
-}
-
-impl PaneHandle {
-    /// A stream that terminates when the pane closes.
-    pub fn events(&mut self) -> impl Stream<Item = PaneEvent> { ... }
-}
-```
-
-Internally, `observe_pane` creates **two subscriptions** against the registry:
-one for `%output/%extended-output` with `object_id = pane`, and one for
-lifecycle events (`%window-pane-changed`, `%pane-mode-changed`). Both channels
-feed into a multiplexed `PaneEvent` stream. When a lifecycle subscription
-yields a "pane closed" event, the combined stream terminates. `PaneHandle::drop`
-cancels both subscriptions.
-
-This layer does not require registry changes. It is a consumer of the
-subscription surface, not a modification of it. It belongs in the design doc
-because it is the primary motivation for object-scoped filters: the watch
-scenario is the use case, and `PaneHandle` is the ergonomics.
-
----
-
-## 6. The pump — one thread, one registry, one dispatch loop `[inf]`
-
-The pump is a single thread running a loop:
-
-```
-loop {
-    msg = channel.recv()
-    match msg {
-        Line(text)      => dispatch_line(registry, text),
-        RegisterQuery(q)=> registry.register(q),
-        CancelQuery(id) => registry.cancel(id),
-        Subscribe(f)    => registry.add_subscription(f),
-        Unsubscribe(id) => registry.remove_subscription(id),
-        Eof | %exit     => drain_and_stop(registry),
-    }
-}
-```
-
-### 6.1 Line dispatch
-
-```
-fn dispatch_line(reg: &mut Registry, line: &str) {
-    if reg.in_block {
-        // body line for the inflight query
-        match reg.inflight.decoder.push_line(line) {
-            Ok(Some(row)) => {
-                let _ = reg.inflight.row_tx.send(StreamItem::Row(row));
-            }
-            Ok(None) => {}   // partial row; decoder accumulating
-            Err(e) => {
-                let _ = reg.inflight.row_tx.send(StreamItem::Error(e.into()));
-            }
-        }
-        if line.starts_with("%end") || line.starts_with("%error") {
-            reg.inflight.decoder.finish();
-            reg.inflight.row_tx.send(StreamItem::Complete);
-            reg.inflight = None;
-            start_next_pending(reg);
-        }
-        return;
-    }
-
-    // non-body line: check subscriptions
-    if let Some(event) = parse_event(line) {
-        for sub in &mut reg.subscriptions {
-            if sub.filter.matches(&event) {
-                let sent = sub.event_tx.send(StreamItem::Event(event.clone()));
-                // handle backpressure: if send fails (bounded full), apply policy
-            }
-        }
-    }
-}
-```
-
-Note: this sketch merges body-line dispatch and event dispatch into one function
-for clarity. Today they are separated into `pump_block_line` and the outer
-`pump_line` (`[src parser.rs:69-138]`). The merged version preserves the
-property: body lines go to the decoder *only*; event lines go to subscriptions
-*only*; no line is ambiguously dispatched.
-
-### 6.2 Starting an in-flight query
-
-```
-fn start_query(reg: &mut Registry, pending: PendingQuery) {
-    let line = pending.invocation.to_control_line();  // the tested encoder
-    reg.stdin.write_all(line.as_bytes());
-    reg.stdin.write_all(b"\n");
-    reg.inflight = Some(pending.inner);
-}
-```
-
-The `to_control_line()` call is the **Invocation encoder** — the missing deep
-module from the prior wave, gpt's core contribution. Today the pump calls
-`format!("{}\n", rendered)` on a raw string (`[src session.rs:209]`); the
-encoder is the tested boundary that prevents this from being injection-unsafe.
-It is the only place control-line quoting is decided.
-
-### 6.3 Backpressure rationale
-
-- **Reply rows:** unbounded. A reply body is bounded by the query itself
-  (you're not going to have a million-row `list-panes`; and `capture-pane`
-  content is tokenised to rows). The channel grows but within the bounds of the
-  reply volume. No backpressure needed.
-- **Output events:** bounded with drop-oldest. `%output` is a terminal byte
-  stream that can produce tens of thousands of events per second. The watcher
-  picks the capacity and the policy. A slow consumer sees `Pressure` events and
-  knows bytes were lost; a fast consumer sees every event. The pump never blocks
-  because a consumer is slow — the policy absorbs the pressure locally.
-- **Lifecycle events:** unbounded. They are infrequent; a slow consumer can
-  buffer a few hundred without concern. If a consumer is so slow that
-  lifecycle events accumulate unboundedly, the consumer is broken and the
-  unbounded channel is a deliberate "let it grow and fail visibly" choice.
-
-This is a conscious departure from today's model: the global `no-output`
-opt-out (`[src session.rs:149-157]`, `[src command.rs:85-88]`) is replaced by
-per-subscription policy. A session can have one output watcher using
-`BoundedDrop` and be unaffected by another.
-
----
-
-## 7. How the hard cases resolve `[inf]`
-
-### 7.1 Cancellation mid-flight
-
-The caller drops the `QueryHandle`. The pump receives the cancel message.
-Scenarios:
-
-- **Query still queued** (`pending`): remove it. The decoder was never driven.
-- **Query is `inflight`**: the decoder's next `push_line` call returns an
-  immediate `Ok(None)` (cancelled decoder skips all lines). At `%end` or
-  `%error`, `finish` is a no-op, the slot is freed, and the next pending query
-  starts. The cancelled query's channel sender is dropped; late rows error
-  harmlessly on send. No row from the cancelled query reaches any consumer.
-- **Cancelled during `%output` drain**: same thing. The pump must drain the
-  block to free the slot (because tmux will still emit `%end`), but the
-  cancelled decoder discards everything.
-
-This is the structural guarantee that a cancelled query's rows cannot leak to a
-subsequent consumer — the decoder is per-query and retires with the query. No
-shared mutable parse state.
-
-### 7.2 Output backpressure
-
-A watcher picks `BoundedDrop { capacity: 1024 }`. When the pump sends the 1025th
-event and the channel is full: the send fails. The pump increments a per-
-subscription `dropped` counter in the registry. When `dropped % 256 == 0`, the
-pump sends a `Pressure { dropped }` event on the *same channel* (replacing what
-would have been an output event), and `dropped` resets to 0. The watcher sees
-`Pressure` and knows "I lost N events; redraw from the last full frame." The
-pump never blocks on a slow output consumer.
-
-### 7.3 Dynamic schemas (the power-user path)
-
-A caller wants 3 of 35 `Pane` fields, not the focused 6. They build a schema:
-
-```rust
-let schema = PaneSchema::fields(&[
-    Field::PaneId,
-    Field::SessionName,
-    Field::PanePid,
-]);
-let stream: QueryHandle<Row> = session.execute(schema)?;
-while let Some(item) = stream.next().await {
-    let row = item.unwrap_row();
-    let pid: u32 = row.get(Field::PanePid)?;   // checked typed accessor
-}
-```
-
-The `PaneSchema` is a `Query` whose `create_decoder()` returns a decoder that
-knows exactly these three fields. The format string is generated from the same
-field list. There is no `.format()` method that can desync from the decoder —
-the schema is the single source. This is the unified path from §6 of
-`stream.md`: the power user's field selection and the typed `query::Panes` are
-the same mechanism.
-
-### 7.4 Versioned codecs
-
-The current typed module documents four row codec shapes (`[src typed.rs:9-24]`):
-`#{q:}`+shlex, tab-separated, single-buffer, and default-output. The registry
-doesn't pick codecs — the query type does, via `create_decoder`. A
-`query::Panes` knows it uses `#{q:}`+shlex for tmux ≥ X and tab-separated for
-older; the decoder factory checks the feature gates and constructs the right
-codec. The registry is codec-agnostic. Codec knowledge lives in the query
-types, which is where per-command version-branching already lives
-(`[src commands/windows_and_panes/split_window.rs:322-344]`).
-
-### 7.5 The raw/custom escape hatch
-
-For commands the crate has no typed decoder for (the long tail of ~90 commands,
-or newly-added tmux commands), a `RawQuery` wraps an arbitrary `Invocation` and
-returns raw body lines:
-
-```rust
-let raw = session.execute(RawQuery::new(
-    Invocation::named("list-panes").arg("-F").arg("#{pane_id}"),
-))?;
-while let Some(item) = raw.next().await {
-    match item {
-        StreamItem::Row(row) => { /* raw line text */ },
-        ...
-    }
-}
-```
-
-`RawQuery`'s decoder is the identity decoder (each line is a row). This is the
-escape hatch — deepseek's flexibility at the edge, not the core. Callers who
-need a custom decoder for a raw command construct their own decoder and build a
-custom query type — but that's the 1% path.
-
-### 7.6 No request-id — honest handling
-
-The protocol doesn't have one. The registry doesn't fake one. The in-flight
-slot and FIFO ordering are the only correlation mechanism available, and the
-type system enforces "at most one." A consumer who sends a query and drops the
-handle before it starts is cancelling, not leaking. A consumer who holds two
-handles (one active, one queued) doesn't need a request-id — the FIFO order is
-the implicit correlation. This is not a shortcoming of the design; it's the
-honest acknowledgement of the protocol's limit.
-
----
-
-## 8. The consumer surface in one view `[inf]`
-
-```rust
-// --- fixed query (the common case) ---
-let panes: QueryHandle<Pane> = session.execute(query::Panes::new().all())?;
-while let Some(item) = panes.next().await {
-    match item {
-        StreamItem::Row(pane) => render_pane(pane),
-        StreamItem::Complete => break,
-        StreamItem::Error(e) => handle_err(e),
-    }
-} // handle dropped here → cancellation if query still in flight
-
-// --- watch / subscription ---
-let watcher: SubHandle<Event> = session.subscribe(SubscriptionFilter {
-    kinds: EventKindSet::OUTPUT | EventKindSet::PANE_CHANGED,
-    object_id: Some(ObjectId::Pane("%5".into())),
-    backpressure: BackpressurePolicy::BoundedDrop { capacity: 1024 },
-})?;
-while let Some(event) = watcher.next().await {
-    match event {
-        Event::Output(bytes) => { ... }
-        Event::PaneChanged(pane_id) => { ... }
-        Event::Pressure { dropped } => { /* redraw from scratch */ }
-    }
-} // handle dropped → unsubscribed
-
-// --- object identity ---
-let pane: PaneHandle = session.observe_pane("%5")?;
+// An object: observe a pane across its lifetime.
+let pane: PaneHandle = session.observe_pane("%5")?;   // warm from map, then live
 while let Some(ev) = pane.events().await {
-    match ev {
-        PaneEvent::Output(bytes) => { ... }
-        PaneEvent::Closed => break,
-    }
-} // handle dropped → subscriptions cancelled
-
-// --- dynamic schema (power user) ---
-let schema = PaneSchema::fields(&[Field::PaneId, Field::SessionName]);
-let rows: QueryHandle<Row> = session.execute(schema)?;
-while let Some(item) = rows.next().await {
-    let name = item.unwrap_row().get(Field::SessionName)?;
+    match ev { PaneEvent::Output(b) => …, PaneEvent::Closed => break, … }
 }
-
-// --- raw escape hatch ---
-let raw: QueryHandle<String> = session.execute(RawQuery::new(
-    Invocation::named("list-panes").arg("-F").arg("#{pane_id} #{session_name}"),
-))?;
 ```
 
+Properties that fall out:
+
+- **`execute_collect`** is a convenience — `stream.collect()` over a fixed schema
+  — for the batch-shaped caller. It is sugar atop the stream, not the foundation.
+- **Dropping a handle cancels it** (RAII). A dropped `StreamHandle` retires the
+  decoder and frees the slot; a dropped `SubHandle` removes the subscription.
+  Cancellation is not a separate API; it is the absence of the handle.
+- **The typed `Vec<Pane>` is `StreamHandle<Pane>.collect()`** over a fixed
+  schema. The power user's dynamic schema and the typed query are the *same*
+  mechanism at two field-widths — the schema couples format and decoder (§6.1),
+  so the catalog/query distinction of the batch world dissolves into one
+  schema-driven stream.
+
 ---
 
-## 9. Connection to the command-architecture wave `[inf]`
+## 5. The object model — snapshots ⊕ deltas, folded live
 
-This registry design does not re-do the prior wave's work. It **installs it in
-the pump** at the seams the wave identified:
+This is the layer interface-control actually wants, and the one no prior
+document engaged.
 
-| wave contribution | where it lives in this design |
+**A query is a snapshot. An event is a delta. The object map is the fold of
+both.** A reactive consumer should almost never issue a query directly; it
+should read the map (current state) and stream deltas (changes). Attaching a UI
+mid-session is then trivial: the map is warm, `observe_*` yields present state
+immediately, then live updates — no query round-trip, no "query then subscribe
+and hope nothing changed in between" race. The registry *is* the race-free
+rendezvous between snapshot and delta.
+
+Object handles are the home for identity:
+
+```rust
+struct PaneHandle {
+    id: PaneId,                       // stable across the pane's life
+    state: watch::Receiver<PaneState>,// current snapshot, live-updated
+    events: SubHandle<PaneEvent>,     // lifecycle deltas
+}
+```
+
+- `state` is the folded current value (from the map); `events` is the delta
+  stream. Both are scoped to one id.
+- `PaneEvent::Closed` ends the stream and marks the map entry gone. Subsequent
+  `observe_pane("%5")` is refused or returns a born-dead handle — the dead-object
+  invalid state is unrepresentable (§6).
+
+The map is maintained by the registry from events alone once warm, so the
+common case ("I care about these three panes") costs no full-system query.
+
+---
+
+## 6. The invalid-states catalog — the design spec
+
+This is the heart of the architecture, stated as the principle the user keeps
+invoking: **make invalid states unrepresentable — at the registry boundary.**
+Each row names an invalid state and the mechanism that makes it unrepresentable.
+This table *is* the spec; if a row can't be guaranteed by construction, the
+design has a hole.
+
+| # | invalid state | mechanism that forbids it |
+|---|---|---|
+| 1 | two queries in flight | the query slot is `Option<QueryState>`; single-occupancy is a type fact, not a check (`[src parser.rs:30]`, protocol-forced) |
+| 2 | wrong decoder paired with a query | no API surface pairs a decoder with an invocation; the schema determines the decoder; there is no `execute(spec, decoder)` |
+| 3 | wrong codec for a command/version | the schema declares its codec(s) and version availability; the registry validates against the negotiated tmux version → `CodecError::Unsupported`, never a mis-parse |
+| 4 | subscribe to a dead object | the object map knows the id is gone; `observe()` is refused or returns a born-dead handle |
+| 5 | late row from a cancelled query leaks to a new consumer | the decoder is retired with the slot; the epoch gates delivery; the pump drains-and-discards to `%end` |
+| 6 | event delivered to a cancelled subscription | dispatch looks up `SubId` in the live table; a removed `SubId` has no entry; no representation for stale delivery |
+| 7 | stream ends mid-row as a silent partial value | the stream terminates with a typed `StreamError::Incomplete`, not a half-filled `Vec` |
+| 8 | query against a tearing-down session | the lifecycle gate refuses `execute` on `TearingDown`; `%exit` → `Dead` fails all handles with `SessionError` |
+| 9 | a format variable the running tmux lacks | schema availability vs negotiated version → `CodecError::Unsupported` at schema-resolution time, not a runtime row mismatch |
+| 10 | backpressure silently unbounded (DoS) | every subscription has a `BoundedQueue` with a declared full-policy; unbounded is not constructible |
+| 11 | consumer backpressure corrupts the state model | the registry owns the map losslessly (write-model); consumers get bounded views (read-model); the two never share a queue |
+| 12 | correlating an event with the query that caused it | events carry the epoch / causal token the registry stamps; a `%pane-changed` resulting from *my* `split-window` is linkable to that query's epoch |
+
+Row 12 deserves emphasis: today, "the `%pane-changed` that resulted from my
+mutation" is on a disjoint channel from the query that caused it — there is no
+join. Stamping events with the causal epoch makes causality representable, which
+is the difference between an event firehose and an event *log*.
+
+### 6.1 Where the `-F`/decoder mismatch went
+
+The batch world's flagship invalid state — "caller sets a custom `-F`, the fixed
+decoder misreads it" — does not appear in the catalog because **streaming
+dissolved it**. When the schema emits the format string and the row decoder from
+one declaration (rows 2–3), they cannot disagree; there is no longer a typed
+query with a hidden fixed format to desync. The gospel's batch-world target is
+obsolete — and the effort it represented is redirected here, to the lifecycle
+and registry invariants that streaming actually depends on.
+
+---
+
+## 7. Decoder resolution — the "intelligent decoder" concretely
+
+The consumer never picks a decoder, but the system picks an *intelligent* one.
+The resolution is a pure function the registry owns:
+
+```
+query type Q            ──associated──▶  Q::Schema
+Schema + tmux version   ──resolve─────▶  Codec          (q:+shlex | tab | single-buffer | default-output)
+Schema + Codec          ──build───────▶  Decoder        (concrete, owned by the query slot)
+```
+
+The caller names `Q` (or supplies a dynamic `Schema`); everything below the
+first arrow is internal. The codec knowledge currently scattered per-command in
+`typed.rs` (`[src typed.rs:9-24]` — the four row shapes, chosen ad hoc per impl)
+centralizes into one schema→codec table, parameterized by version. Consequences:
+
+- **A new command** is "register its schema (fields, codec, availability)," not
+  "pick a decoder at every call site." Consistency by construction.
+- **Version-awareness unifies.** The cfg-gate lattice that today gates command
+  *flags* migrates to schema *availability* — one mechanism version-gates both
+  the `commands/` and the `variables/` worlds. This is a large, previously
+  un-named convergence.
+- **The dynamic path is intent, not a decoder.** The power user declares
+  `PaneSchema::fields(&[…])`; the system builds the decoder. γ survives intact,
+  as intent.
+
+---
+
+## 8. Backpressure, cancellation, async — the decided policies
+
+These are decided *at the registry*, not left to the consumer.
+
+**Backpressure.** Every subscription has a bounded queue with a declared
+full-policy:
+
+- `Latest` — drop oldest, keep newest. Right for high-volume telemetry (terminal
+  output), where recency dominates and stale frames are worthless.
+- `Block` — apply pressure back toward the pump. **Only safe for the sole
+  consumer of a stream**, else head-of-line blocking stalls everyone.
+- `Close` — signal overload and end the subscription (fail loud, not silent).
+
+The registry's own model updates are **lossless and unbounded internally** (they
+are small: state transitions, not byte streams); only consumer-facing *delivery*
+is bounded. The all-or-nothing `no-output` opt-out (`[src session.rs:149-157]`)
+is replaced by per-subscription flow control. Open question to prototype:
+whether `%output` (the one genuinely high-volume, byte-heavy stream) needs a
+coalescing policy that merges adjacent byte chunks, or a `Latest` frame policy —
+this is the highest-risk backpressure decision (§9).
+
+**Cancellation.** RAII. Drop a handle → the registry removes it → the pump
+discards subsequent lines for that epoch. A cancelled query's remaining
+`%begin…%end` block is drained-and-discarded (tmux will emit it regardless) until
+`%end` frees the slot. Cancellation-safety is the argument for the decoder living
+in the slot (droppable) rather than fused to the command (not) — which is
+exactly the wave's parser-off-command move, repurposed.
+
+**Async.** The registry is runtime-agnostic; the handles are the adaptation
+layer. Internally the pump is a thread driving the registry; the surface exposes
+channels/streams so a **sync** consumer can `recv()` and an **async** consumer
+can `.await`. The trait shapes are async-neutral — they never assume the consumer
+is a blocking thread, because interface-control consumers overwhelmingly are
+not. No mandated runtime (tokio vs async-std vs hand-rolled); the handle adapts.
+
+---
+
+## 9. The escape hatch — deepseek's flexibility at the edge
+
+The registry resolves decoders for everything it knows. For what it does not —
+a command with no registered schema, a one-off tmux invocation — there is a raw
+path:
+
+```rust
+let raw: StreamHandle<String> = session.execute_raw(invocation)?;
+```
+
+Here the caller *does* own the decoding (the rows are raw lines), because the
+system has no knowledge to resolve from. This is deepseek's flexibility —
+**preserved as an explicit escape hatch at the edge, not the composition
+primitive at the core.** The 90+ known commands get system-resolved decoders and
+typed handles; the long tail gets raw lines. Flexibility where it's needed,
+safety by default. The moment a raw command gets a registered schema, it
+graduates from the escape hatch to the typed surface with no consumer-visible
+API change — the handle just gains a typed `Row`.
+
+---
+
+## 10. How this relates to the command-architecture wave
+
+Not a replacement — a repositioning.
+
+| the wave (types) | this (runtime) |
 |---|---|
-| **parser off the command** (fresh decoder per execution) | `Query::create_decoder()` returns a fresh decoder; the decoder is the parsing unit, not the command struct |
-| **Invocation + tested encoder** deep module | `Invocation::to_control_line()` called once in `start_query` (§6.2); the only control-line encoding boundary |
-| **schema as source of truth** (one declaration → format + decoder) | the dynamic schema path (§7.3) and `FeatureGateSchema` (§7.4); query types delegate to schemas internally |
-| **two products, one mechanism** (catalog vs query distinction reframed) | catalog is a subprocess adapter (invocation → `to_argv()` — outside the registry); query is the typed streaming path above; both build `Invocation` |
-| **control-mode-primary, subprocess-adapter** | the registry is control-mode-only; subprocess is a separate transport that calls `Invocation::to_argv()` — no registry, no streaming, no subscriptions (batch by nature) |
-| **reply-text-is-identical (Seam B)** | the decoder's `push_line` codepath does not differ per transport; the subprocess adapter feeds captured-stdout lines to the same decoder (non-streaming, but same codec) |
+| construction (`cmd::`/`query::`) | the **intent** the consumer declares |
+| `Invocation` + encoder | Layer 0, adopted unchanged |
+| schema (format + decoder coupling) | the registry's decoder-resolution input |
+| parser off the command (fresh decoder) | repurposed: decoder lives in the query slot, enabling cancellation |
+| integrated ergonomics | preserved as *handles*, not decoder-pairing |
 
-The wave's conversation — about `Command` traits, decoder placement, schemas —
-produced the primitives. The registry composes them into a surface where the
-consumer doesn't pick them and the invalid states (wrong decoder, leaked rows,
-unbounded memory, subscription-to-nothing) are unrepresentable by construction.
-
----
-
-## 10. What's load-bearing now vs deferred
-
-**Load-bearing** — must be settled before the query/schema types are drawn:
-
-1. The registry as the single pump-owned routing/dispatch structure (§2).
-2. `Query` separated from `Decoder`; decoder internal, consumer sees rows (§3.2–3.3).
-3. `SubscriptionFilter` with object-id affinity and per-subscription backpressure policy (§4.2).
-4. The `Invocation` encoder as the single control-line serialization boundary (§6.2).
-5. Row emission at `push_line`, not at `finish` (§3.3) — the streaming guarantee.
-6. RAII cancellation via handle drop (§3.5, §4).
-
-**Deferred** — implementation choices that don't change the architecture:
-
-- Exact channel types (tokio `mpsc` vs `std::sync::mpsc` vs `crossbeam`).
-- The `PaneHandle` API surface (depends on which tmux events carry lifecycle info).
-- The codec-registry proposal from earlier (§7.4's versioned codec dispatch within `create_decoder` — each query type owns its own codec knowledge; centralization can wait).
-- The secondary subscription index (`HashMap<ObjectId, ...>`) — only if profiling shows O(N) routing is hot.
-- The generator (commands and format-variables) — targets the query types and schemas that implement `Query`, which are downstream of this design.
-- `bon` on construction structs — orthogonal; applies to `Invocation` construction, not the streaming surface.
-- `target::` wiring — orthogonal construction cleanup.
+The wave's type work is **necessary and feeds the registry.** The registry is
+what turns that type work into a streaming system instead of a nicer batch API.
+Build order reflects this: settle the registry and the streaming surface first
+(§11), because the wave's query/schema types must be shaped to *serve* it — a
+`Query` here yields a `StreamHandle`, not a `Reply`.
 
 ---
 
-## 11. What not to do `[inf]`
+## 11. What to build first — the revised gate
 
-- **Don't expose decoder types to consumers.** The consumer picks a query
-  type or schema. The decoder is constructed internally by `create_decoder`.
-  There is no surface where a consumer can pair a decoder with an invocation
-  — that surface IS the invalid state.
-- **Don't keep the single-callback `Handler` for events.** Replace with the
-  subscription ledger (§4). One callback is neither composable nor filterable
-  nor cancellable.
-- **Don't batch rows until `%end`.** Rows are emitted via `push_line` as they
-  are decoded (§3.3). `finish` validates, it does not return data.
-- **Don't make backpressure a global toggle.** Output volume is per-watcher;
-  the policy is per-subscription (§4.2, §6.3). The global `no-output` opt-out
-  is retired.
-- **Don't assume the consumer is a blocking thread.** The `QueryHandle` and
-  `SubHandle` are channel-based; async and sync consumers both pull from
-  channels. No trait mandates a runtime.
-- **Don't pursue concurrent queries as a goal.** The protocol has no request-id
-  and processes serially (§1.1). One query in flight, FIFO queued — honest,
-  protocol-respecting, and the type system enforces it.
-- **Don't fuse parse state into the query struct.** The decoder is a separate
-  object created fresh per execution — the convergent move of the prior wave,
-  now structural to cancellation-safety and the streaming guarantee.
+The prior gate was "one invocation serves both transports." The registry adds a
+harder, more load-bearing gate. The prototype is still private and falsifiable,
+but it is now a **streaming slice**, not a request/response slice:
+
+1. **A registry with a real query slot and a real subscription table** — one
+   in-flight query + two subscriptions, coexisting.
+2. **One streaming query** — `list-panes`, consumed as a row-stream (not a batch)
+   while a `%output` watcher on one pane flows concurrently.
+3. **One object handle** — `observe_pane`, warm-from-map + live deltas, ending
+   cleanly on `%window-close`.
+4. **A decided backpressure policy** exercised under realistic `%output` volume —
+   the highest-risk decision; the one most likely to falsify a naive design.
+5. **Every catalog row that can be tested cheaply** — especially 5 (cancelled
+   query, no late-row leak) and 6 (cancelled subscription, no stale delivery).
+
+**Decision gate:** advance only if the consumer meets the row-stream, two
+subscriptions coexist with a query, the object handle is race-free, and the
+backpressure policy holds under load. If it fails, fix the registry — do not
+bolt streams onto a batch-shaped trait.
+
+### Ordering
+
+Streaming is not Phase N. It is the load-bearing constraint the type refactor
+must serve. Designing query/schema types first and bolting streams on later is
+the failure mode: the batching boundary bakes into the trait shapes (as it did
+into today's `Command` trait) and forces a second rewrite. **Settle the
+registry; then let the wave's type work serve it.**
 
 ---
 
-## 12. References `[src]`
+## 12. What explicitly not to do
 
-- Pump threading model + mpsc job channel + blocking `execute`:
-  `control_mode/session.rs:1-8,146,197,201,282-289,354-384`
-- Sans-IO line dispatch + in-flight slot:
-  `control_mode/parser.rs:30,40-48,69-138`
-- `BodySink` stash + type-erased reply:
-  `control_mode/command.rs:41-48`
-- Two-stream split (solicited returned, unsolicited pushed):
-  `control_mode/command.rs:1-8`
-- `Interest` as kind-bitmask, single `Handler` callback:
-  `control_mode/command.rs:81-135`
-- Four row codec shapes documented:
-  `control_mode/typed.rs:9-24`
-- `RawCommand` as the existing escape hatch:
-  `control_mode/command.rs:50-79`
-- Global `no-output` opt-out via `refresh-client -f no-output`:
-  `control_mode/session.rs:149-157`
-- Per-command `shell_quote` helper (not a reusable boundary):
-  `control_mode/typed.rs:39-47`
+- **Don't keep `execute() -> Reply` as the foundation.** It is the batching
+  boundary. It survives only as `execute_collect` sugar atop a stream.
+- **Don't expose decoder selection to the consumer.** No `execute(spec, decoder)`,
+  no call-site composition. The pairing surface is the invalid state.
+- **Don't let a single consumer's backpressure block the pump globally.**
+  Per-subscription bounded queues; the registry's model updates are never gated
+  by a consumer.
+- **Don't mandate an async runtime.** The registry is runtime-agnostic; handles
+  adapt to sync or async consumers.
+- **Don't pursue concurrent queries.** The protocol forbids it (no request-id,
+  serial server). The win is concurrent *streams* (rows + events + watches), not
+  concurrent *queries*.
+- **Don't build the eager-full object model first.** The map is lazy/warm-on-
+  demand; a minimal consumer must not pay for a list-everything.
+- **Don't let consumer delivery and model-maintenance share a queue.** That is
+  the corruption path (row 11).
 
-Prior artifacts in this directory are not re-litigated. `stream.md` is the
-diagnosis; this doc is the forward direction.
+---
+
+## 13. References
+
+Existing transport mechanics verified this session (`[src]`):
+
+- Single in-flight slot, FIFO queue, blocking `execute`, positional rendezvous:
+  `control_mode/session.rs:146,197,201,282-289,354-384`.
+- Sans-IO line dispatch (body → `BodySink`, events → `Handler`); the `inflight`
+  slot: `control_mode/parser.rs:30,40-48,69-138`.
+- Two-stream seam ("no `on_block`"), kind-only `Interest`, single-callback
+  `Handler`, no object affinity: `control_mode/command.rs:1-8,81-135`.
+- Unbounded pump channel + all-or-nothing `no-output`: `control_mode/session.rs:146-157`.
+- The four row codecs chosen ad hoc per command: `control_mode/typed.rs:9-24`.
+
+Sibling artifacts referenced conceptually, not re-litigated:
+`.design/command/stream.md` (the batching-boundary finding this builds on).
