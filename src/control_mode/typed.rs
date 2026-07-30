@@ -1252,3 +1252,53 @@ impl Command for ShowBuffer {
     }
 }
 
+// === has-session ========================================================
+
+/// `has-session` as a typed control-mode command.
+///
+/// **This command produces no stdout.** `has-session` checks whether a session
+/// exists and signals the result purely through success-vs-`%error`: a found
+/// session completes the `%begin..%end` block empty (ok), a missing one yields
+/// `%error can't find session: …` (surfaced to the caller as an [`Error`]). The
+/// typed [`Reply`](Command::Reply) is therefore `()` — the idiomatic `?` / match
+/// on [`execute`](crate::control_mode::ControlSession::execute) carries the
+/// "does not exist" case, mirroring [`FindWindow`].
+///
+/// [`target`](HasSession::target) (`-t`) is a *session* target; if omitted,
+/// tmux resolves against the current session (in control mode, the attached
+/// one). See tmux's `cmd-new-session.c` (`cmd_has_session_entry`). (Alias:
+/// `has`.)
+#[derive(Default)]
+pub struct HasSession {
+    target: Option<String>,
+}
+
+impl HasSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// `-t target-session`: the session whose existence is being checked. If
+    /// omitted, tmux checks the current session.
+    pub fn target(mut self, target: impl Into<String>) -> Self {
+        self.target = Some(target.into());
+        self
+    }
+}
+
+impl Command for HasSession {
+    type Reply = ();
+    fn render(&self) -> String {
+        let mut s = String::from("has-session");
+        if let Some(t) = self.target.as_ref() {
+            s.push_str(&format!(" -t {}", shell_quote(t)));
+        }
+        s
+    }
+    fn push_body_line(&mut self, _line: &str) {
+        // has-session emits no body; success vs %error is the whole signal.
+    }
+    fn finish(self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+

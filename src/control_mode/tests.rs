@@ -1612,6 +1612,84 @@ fn show_buffer_live() {
     );
 }
 
+// --- typed commands: has-session ----------------------------------------
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn has_session_render_is_stable() {
+    use super::typed::HasSession;
+
+    // Bare has-session: checks the current session.
+    assert_eq!(HasSession::new().render(), "has-session");
+
+    // Named target; a spaced name is shell-quoted.
+    let named = HasSession::new().target("my session").render();
+    assert!(named.starts_with("has-session -t "), "{named}");
+    assert!(named.contains("'my session'"), "{named}");
+}
+
+#[test]
+#[cfg(feature = "control_mode")]
+fn has_session_finishes_unit_ignoring_body() {
+    use super::typed::HasSession;
+
+    // has-session emits no body in practice; anything pushed is ignored and
+    // the reply is ().
+    let mut cmd = HasSession::new().target("s0");
+    cmd.push_body_line("ignored");
+    let reply = cmd.finish().unwrap();
+    assert_eq!(reply, ());
+}
+
+#[test]
+#[ignore = "requires a live tmux server"]
+#[cfg(feature = "control_mode")]
+fn has_session_live() {
+    use std::process::{Command as StdCommand, Stdio};
+
+    use super::command::{Interest, NoopHandler};
+    use super::session::ControlSession;
+    use super::typed::HasSession;
+
+    if !tmux_available() {
+        eprintln!("skipping: tmux not installed");
+        return;
+    }
+
+    let sock = format!("tic-hs-{}", std::process::id());
+    let session = format!("s{}", std::process::id());
+    let created = StdCommand::new("tmux")
+        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .status()
+        .unwrap()
+        .success();
+    assert!(created, "creating session");
+
+    let child = StdCommand::new("tmux")
+        .args(["-L", &sock, "-C", "attach-session", "-t", &session])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
+
+    // Existing session: ok, reply is ().
+    let reply = cs.execute(HasSession::new().target(&session)).unwrap();
+    assert_eq!(reply, (), "has-session reply is unit for an existing session");
+
+    // Missing session: the %error block surfaces as Err — the whole signal.
+    let missing = cs.execute(HasSession::new().target("tic-does-not-exist"));
+    assert!(
+        missing.is_err(),
+        "has-session on a missing session must Err, got {missing:?}"
+    );
+
+    drop(cs);
+    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+}
+
 // --- serde: every reply/event type impls Serialize ----------------------
 
 #[cfg(all(test, feature = "serde"))]
