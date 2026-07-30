@@ -18,9 +18,10 @@
 //!   preserve alignment; tabs never appear in tmux name/tty/session values.
 //! - **Single-buffer** (`DisplayMessage`, `CapturePane`): the body lines ARE
 //!   the reply, joined with `\n`.
-//! - **Default-output parsing** (`ShowOptions`, `ListKeys`): some commands
-//!   reject `-F`, so we parse their native `name value` / `bind-key -T …`
-//!   output directly.
+//! - **Default-output parsing** (`ShowOptions`, `ListKeys`): these commands
+//!   lack `-F` on the tmux versions this crate targets (`ShowOptions` only
+//!   gained `-F` in the post-3.7b development tree), so we parse their native
+//!   `name value` / `bind-key -T …` output directly.
 //!
 //! Optional/bool/numeric field extraction across the row shapes is shared via
 //! the [`fields`](crate::control_mode::fields) helpers.
@@ -514,12 +515,14 @@ pub struct OptionEntry {
 /// `show-options` as a typed control-mode command. Reply is a list of
 /// [`OptionEntry`].
 ///
-/// `show-options` does **not** support `-F`, so this parses the default
-/// `name value` output. tmux shell-quotes multi-word values (e.g.
-/// `default-command "echo hi there"`), so the whole line is run through
-/// `shlex::split`: field 0 is the name, the remaining fields re-joined with a
-/// single space are the unquoted value. Scope flags select which option table
-/// is queried:
+/// This parses the default `name value` output rather than `-F`: the `-F`
+/// flag is absent on released tmux through 3.6 (it appears only in the
+/// post-3.7b development tree), and this crate supports older versions, so
+/// the native format is the version-safe choice. tmux shell-quotes multi-word
+/// values (e.g. `default-command "echo hi there"`), so the whole line is run
+/// through `shlex::split`: field 0 is the name, the remaining fields
+/// re-joined with a single space are the unquoted value. Scope flags select
+/// which option table is queried:
 ///
 /// - [`server`](ShowOptions::server) (`-s`) — server options
 /// - [`global`](ShowOptions::global) (`-g`) — global session/window options
@@ -1210,9 +1213,10 @@ impl Command for FindWindow {
 /// caller as an [`Error`]), so the `Ok(String)` path only carries real contents.
 ///
 /// Note: `paste-buffer` is the related command for *inserting* a buffer into a
-/// pane (`paste-buffer -p` prints to stdout like this command does). As of tmux
-/// 3.6 `show-buffer` is **not** marked deprecated and remains the straightforward
-/// way to read a buffer's text. (Alias: `showb`.)
+/// pane as keyboard input — it writes to the pane's pty, not stdout, and its
+/// `-p` flag toggles bracketed-paste delimiters (it does **not** print). To
+/// read a buffer's text, use `show-buffer` (here) or `save-buffer -`. As of
+/// tmux 3.6 `show-buffer` is **not** marked deprecated. (Alias: `showb`.)
 #[derive(Default)]
 pub struct ShowBuffer {
     buffer: Option<String>,
