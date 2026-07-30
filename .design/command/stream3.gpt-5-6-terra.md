@@ -41,7 +41,7 @@ sources:
 
 # Stream3 - executable session runtime: permits, transitions, and evidence
 
-The two [`stream2-syn2` designs](stream2-syn2.glm-5-2.md) converge on the
+The two [`stream2-syn2` designs](/.design/command/stream2-syn2.glm-5-2.md) converge on the
 strategic architecture: immutable `SchemaCatalog`, session-owned
 `SessionRuntime`, row streams with bounded collection, subscriptions, explicit
 `Draining`, and fallible projections. That decision is sound and is **not
@@ -162,9 +162,11 @@ pub struct QueueBudget {
 
 `QueueBudget` limits both entries and charged bytes. An item-only capacity is
 not enough for `%output`; one queued item can hold an arbitrarily large byte
-array. The reader rejects a line longer than `max_line_bytes` before it becomes
-an allocated runtime message, and a line-limit violation closes the session as
-a transport fault. The present `BufRead::lines()` reader has no such limit
+array. The reader uses capped scanning: it holds at most `max_line_bytes + 1`
+uncommitted bytes while looking for a newline and emits a line-limit fault as
+soon as that bound is crossed. An oversized line therefore never becomes an
+unbounded `String` or runtime message. The fault closes the session. The present
+`BufRead::lines()` reader has no such limit
 ([`session.rs`](/src/control_mode/session.rs#L159-L184)). `[src]` + `[inf]`
 
 ### 3.1 Budget ownership
@@ -207,6 +209,16 @@ The FIFO guarantee is the order in which the single runtime consumes accepted
 messages, not wall-clock order among simultaneous calls from multiple threads.
 That is the only ordering the channel can actually establish. `[inf]`
 
+`subscribe` follows the same protocol, using a `SubscriptionPermit` from the
+`subscriptions` budget and a `RegisterSubscription` message. If registration
+cannot enter the API inbox, it returns its permit and reports `Busy` or
+`SessionClosed`; no handle is returned. If the handle drops before registration
+is consumed, its shared cancellation fact makes the runtime discard the message
+without inserting a subscription. If it drops after insertion, the runtime
+removes the entry, releases its permit and delivery credit, and no later event
+may enter its mailbox. Output subscriptions add the demand transitions in §7,
+but do not get a different admission or cancellation contract. `[inf]`
+
 ### 3.3 Cancellation before and after writing
 
 Every query has a shared monotonic control record:
@@ -232,6 +244,17 @@ runtime wake. It must not depend on enqueueing another unbounded cancellation
 message. A coalesced cancellation set has at most one entry per accepted
 request; an already-full control inbox is itself evidence that the runtime will
 wake and inspect that set. `[inf]`
+
+`SubscriptionHandle` uses the same shape: `cancel_requested` is visible before
+the runtime receives a deregistration wake. This covers ordinary event
+subscriptions as well as output watches; it is not an output-only rule.
+
+The writer atomically claims a `WriteRequest` and samples `cancel_requested`
+before its first byte. If cancelled, it reports `NotWritten`; otherwise it first
+publishes `RequestDisposition::Written` and only then starts the write. This
+partitions cancellation exactly: cancellation before the claim is local,
+cancellation after `Written` may not stop tmux, and no interval is left
+ambiguous between those two cases. `[inf]`
 
 The observable rule is deliberately asymmetric:
 
@@ -262,17 +285,22 @@ flowchart LR
     Reader[stdout reader worker] -->|bounded WireItem inbox| Runtime
     Runtime -->|capacity 1 WriteRequest| Writer[stdin writer worker]
     Writer -->|bounded WriteResult inbox| Runtime
+    Runtime -->|capacity 1 shutdown latch| Supervisor[child supervisor]
     Tmux[tmux -C] --> Reader
     Writer --> Tmux
+    Supervisor -->|kill / wait| Tmux
     Runtime --> Mailboxes[query and subscription mailboxes]
 ```
 
 ### 4.1 The three owners
 
-- **Reader worker:** owns `ChildStdout` and is the only blocking reader. It
-  frames a bounded-size line into `WireItem`, then blocks on the bounded wire
-  inbox when necessary. EOF, read failure, and line-limit failure are terminal
-  wire items followed by reader closure.
+- **Reader worker:** owns `ChildStdout` and is the only blocking reader. It uses
+  capped scanning rather than `BufRead::lines()`: `fill_buf`/`consume` scans
+  incrementally, copies at most `max_line_bytes + 1` bytes into an in-progress
+  buffer, and faults before appending byte `max_line_bytes + 1`. It then frames a
+  bounded-size line into `WireItem` and blocks on the bounded wire inbox when
+  necessary. EOF, read failure, and line-limit failure are terminal wire items
+  followed by reader closure.
 - **Writer worker:** owns `ChildStdin` and is the only blocking writer. Its
   inbox has capacity one because the scheduler never selects a second positional
   operation while one is pending. It reports `Written`, `NotWritten`, or
@@ -280,12 +308,21 @@ flowchart LR
 - **Runtime worker:** owns lifecycle, framing state, permits, `pending`, active
   work, subscription table, output demand, and projections. It never calls a
   blocking `read` or `write`.
+- **Child supervisor:** owns the remaining `Child` process handle after stdout
+  and stdin are transferred to the reader and writer. It waits on one bounded,
+  idempotent shutdown latch. On `Terminate` it kills the child when needed,
+  waits for it, and drops worker endpoints so blocked read/write workers unwind.
+  The runtime's `Dead` transition uses `try_send`; a full latch means shutdown
+  is already in progress.
 
 The runtime, rather than the reader, runs the sans-I/O framing state machine.
 This retains the current parser's useful one-pass routing boundary while making
-the output a typed `WireItem` that can be replayed. The parser must continue to
-treat notifications as out-of-block messages and body text as block content
-([`parser.rs`](/src/control_mode/parser.rs#L69-L115)). `[src]`
+the output a typed `WireItem` that can be replayed. The current parser treats
+only lines *outside* a reply block as notifications; while `in_block`, every
+non-terminator is body text ([`parser.rs`](/src/control_mode/parser.rs#L69-L77),
+[`parser.rs`](/src/control_mode/parser.rs#L117-L137)). Stream3 preserves that
+protocol interpretation and does not claim notification interleaving inside a
+block. `[src]`
 
 ### 4.2 Writer acknowledgement races
 
@@ -299,8 +336,9 @@ confirmation.
 `WriteFailed` before a begin is a terminal **session** fault, not merely a
 request error. A partial write may have corrupted the positional protocol; the
 safe response is to close the child and fail every outstanding handle. If a
-begin already proves the operation ran, a late writer failure is recorded for
-diagnostics but cannot be allowed to reassign the active reply block. `[inf]`
+begin already proves the operation ran, a late writer failure must not reassign
+the active reply block; it is recorded for diagnostics and then takes the same
+terminal session-shutdown transition. `[inf]`
 
 ### 4.3 Terminal process shutdown
 
@@ -314,9 +352,13 @@ line-limit failure, the runtime performs one idempotent `Dead` transition:
 5. mark projection entries stale except retained explicit tombstones; and
 6. release all permits.
 
-This closes the hang in the current pump: on EOF it notifies only
-`current_tx`, then exits with `pending` jobs still holding reply senders
-([`session.rs`](/src/control_mode/session.rs#L311-L318)). `[src]`
+The current pump does notify `current_tx` on EOF, then drops `pending`; dropping
+their reply senders wakes each blocked caller with its existing session-closed
+error ([`session.rs`](/src/control_mode/session.rs#L201),
+[`session.rs`](/src/control_mode/session.rs#L311-L318),
+[`session.rs`](/src/control_mode/session.rs#L371-L373)). Stream3 makes this
+delivery explicit, uniform across query and subscription handles, and
+independent of channel-drop side effects. `[src]` + `[inf]`
 
 ---
 
@@ -334,6 +376,8 @@ enum Lifecycle {
 }
 
 enum ActiveWire {
+    AwaitingStartupBegin,
+    StartupDraining,
     Idle,
     AwaitingWrite(Work),
     AwaitingBegin { work: Work, delivery: Delivery },
@@ -365,20 +409,47 @@ its line has been written but before tmux starts the reply. Releasing the slot
 then would allow the cancelled request's later block to contaminate the next
 request. Only a terminator frees a written positional operation.
 
+`Attaching` starts as `AwaitingStartupBegin`. Tmux emits an initial reply block
+for the attach/new-session command; the runtime transitions
+`AwaitingStartupBegin -- %begin --> StartupDraining`, discards startup body
+lines, and transitions `StartupDraining -- %end --> Idle`. It then schedules the
+internal `AttachProbe`. A successful probe stores the immutable capability
+snapshot and transitions `Attaching -> Running`; probe error, EOF, `%exit`, or
+malformed startup framing transitions to `Dead` and fails attachment. This is
+the explicit counterpart of the current startup-block drain
+([`session.rs`](/src/control_mode/session.rs#L220-L263)). `[src]` + `[inf]`
+
+`ControlSession::attach` does not return a submission-capable session until
+that transition reaches `Running`. An optional asynchronous attach API returns
+a future with the same completion point; it does not expose `execute` while
+capabilities are absent. Thus capability resolution in §3.2 never races an
+uncompleted attach. `[inf]`
+
 ### 5.1 State transitions
 
 | Current state | Input | Required action | Next state |
 |---|---|---|---|
+| `AwaitingStartupBegin` | initial `%begin` | begin startup drain; no user work is eligible | `StartupDraining` |
+| `StartupDraining` | body row | discard startup output | `StartupDraining` |
+| `StartupDraining` | `%end` | schedule `AttachProbe` | `Idle` |
+| `StartupDraining` | `%error` | fail attachment and terminate the child | `Dead` |
 | `Idle` | scheduled work | transfer one work item to writer inbox | `AwaitingWrite` |
-| `AwaitingWrite(User)` | cancellation before writer pickup | writer reports `NotWritten`; terminalize locally, release permit | `Idle` |
+| `AwaitingWrite(User)` | writer claims cancelled request before its first byte | `NotWritten`; terminalize locally, release permit | `Idle` |
 | `AwaitingWrite` | `Written` | record `Written` disposition | `AwaitingBegin` |
-| `AwaitingWrite` | `%begin` | stdout proves write occurred | `Streaming` |
+| `AwaitingWrite` | `%begin` | stdout proves write occurred; sample cancellation before creating a live producer | `Streaming(Live)` or `Draining` |
 | `AwaitingBegin(Live)` | cancellation | terminalize handle but keep protocol ownership | `AwaitingBegin(Retired)` |
 | `AwaitingBegin` | `%begin` | initialize fresh reply producer if delivery is live; otherwise discard | `Streaming` or `Draining` |
 | `Streaming(Live)` | valid body row | decode and offer it to the query mailbox | `Streaming(Live)` |
 | `Streaming(Live)` | cancellation, mailbox overflow, or decode error | set terminal if needed, retire producer | `Draining` |
-| `Streaming` | `%end` | finish successful producer, terminalize work | `Idle` |
-| `Streaming` | `%error` | terminalize work with tmux error | `Idle` |
+| `Streaming(User)` | `%end` | finish successful producer, terminalize work | `Idle` |
+| `Streaming(User)` | `%end` and reply-plan finish error | terminalize with `QueryTerminal::Decode`, release permit | `Idle` |
+| `Streaming(User)` | `%error` | terminalize work with tmux error | `Idle` |
+| `Streaming(AttachProbe)` | valid body row | accumulate capability evidence | `Streaming(AttachProbe)` |
+| `Streaming(OutputTransition)` | body row | discard or validate against its internal reply plan | `Streaming(OutputTransition)` |
+| `Streaming(OutputTransition)` | `%end`, `%error`, or plan finish error | apply success or failure result to §7 output state before scheduling again | `Idle` |
+| `Streaming(AttachProbe)` | `%end` | validate capabilities, then transition `Attaching -> Running` | `Idle` |
+| `Streaming(AttachProbe)` | `%end` and capability decode error | fail attachment and terminate the session | `Dead` |
+| `Streaming(AttachProbe)` | `%error` | fail attachment and terminate the session | `Dead` |
 | `Draining` | body row | discard without decoding | `Draining` |
 | `Draining` | `%end` or `%error` | retire wire ownership and release permit | `Idle` |
 | any non-`Dead` state | EOF, `%exit`, write failure, invalid framing | perform terminal session shutdown | `Dead` |
@@ -432,8 +503,26 @@ allowed to bypass that inbox and grow an unbounded `pending` list. `[inf]`
 
 ## 6. Mailboxes and terminal algebra
 
-Each public handle has a bounded data mailbox plus a fixed-size terminal control
-record. The control record is not charged as queued data and is always writable.
+Each public handle has a bounded data mailbox plus fixed-size control state. The
+mailbox is a mutex-protected sequence with a condition variable for blocking
+consumers and a registered waker for an optional async adapter. Every data,
+gap, terminal, and cancellation write increments its notification generation
+and wakes waiters after releasing the mutex; `next` always rechecks that
+generation and state under the mutex. There is therefore no lost wake when a
+terminal record arrives while the consumer is parked on an empty data queue.
+
+The terminal control record is not charged as queued data and is always
+writable. For a terminal query failure it clears undelivered data, so the next
+observation is the terminal value rather than a false normal continuation.
+
+For a `Close` subscription overflow or any subscription terminal error, the
+runtime first removes the entry from `SubscriptionTable`, releases its
+`SubscriptionPermit` and queued-delivery credit, writes the terminal control
+record, and wakes the handle. `Latest` replaces the prior queued value and
+returns that value's delivery credit before charging the replacement. `ReportGap`
+uses the ordered, coalesced record below. Thus a terminal subscription remains
+observable to its handle without remaining live or holding session capacity.
+[inf]
 
 ```rust
 enum QueryTerminal {
@@ -474,11 +563,13 @@ pub struct OutputGap {
 ```
 
 The sequence is local observation order, not a tmux byte offset. If a pane
-output mailbox fills, the runtime accumulates one gap record, drops subsequent
-chunks according to that record, and delivers the gap before any later chunk.
-The gap cannot itself be silently lost to a full data mailbox. This gives an
-emulator enough information to reset or redraw without pretending the library
-knows the remote terminal's exact byte position. `[inf]`
+output mailbox fills, the runtime accumulates one gap record and drops
+subsequent chunks into that record. Each queued output item retains its sequence
+number, so `next` delivers queued chunks preceding `first_dropped`, then the
+gap, then any later chunk. The gap cannot itself be silently lost to a full data
+mailbox, and its insertion wakes a parked consumer. This gives an emulator
+enough information to reset or redraw without pretending the library knows the
+remote terminal's exact byte position. `[inf]`
 
 ### 6.1 Collection has a complete error type
 
@@ -548,16 +639,28 @@ and one for `Disabled`, with availability and reply framing. The exact tmux
 commands and their version behavior remain `[probe-needed]`; the runtime must
 not infer them from the current construction-time workaround.
 
+When the scheduler materializes an enable transition, it sets
+`remote = Enabling` before the work enters the writer inbox. When it materializes
+a disable transition, it sets `remote = Disabling` at the same point. If either
+transition is cancelled before its writer claim, the state returns to `Disabled`
+or `Enabled`, respectively. Thus a concurrently registered watcher always sees
+the in-flight remote state rather than the last completed one. `[inf]`
+
 ### 7.1 Demand transitions
 
 | Event | Required state change |
 |---|---|
 | First `watch_output` accepted while disabled | add handle to `waiting`; set `desired_enabled`; schedule one enable transition |
+| Watcher arrives while enabled | insert it directly into `active` with the current observation sequence as its start boundary |
 | Another watcher arrives while enabling | add it to `waiting`; do not schedule another enable |
+| Watcher arrives while disabling | add it to `waiting`; set `desired_enabled`; cancel the disable only if it has not reached the writer, otherwise let it finish and schedule one enable |
+| Watcher arrives while remote state is unknown | add it to `waiting`; schedule one idempotent enable retry |
 | Enable ends successfully | set `remote = Enabled`; move all still-live `waiting` handles to `active`; record each activation observation sequence |
+| Enable ends successfully with no live watcher | set `remote = Enabled`; immediately make disable eligible |
 | Watcher drops while waiting | remove it; if no waiters or active handles remain before writer pickup, cancel the pending enable |
 | Last watcher drops while enabled | set `desired_enabled = false`; schedule one disable transition subject to scheduler fairness |
 | Last watcher drops while enabling | allow the written enable to finish and then schedule disable; never overlap blocks |
+| Disable ends successfully | set `remote = Disabled`; if a watcher arrived while disabling, schedule one enable; otherwise remain disabled |
 | Enable errors | fail all waiting output handles with `OutputControl`; set `remote = Unknown` |
 | Disable errors | leave no caller blocked; record `Unknown` so a later watcher retries enable rather than assuming a remote state |
 
@@ -582,6 +685,35 @@ The selected synthesis correctly rejects an authoritative object map. It still
 leaves one dangerous implication: applying a buffered event after a snapshot
 does not prove that the result is fresh when neither messages carry a shared
 revision. Stream3 adopts a stricter, auditable rule.
+
+### ADR-1: A post-snapshot event invalidates freshness
+
+This deliberately supersedes the Stream2 rule that a declared complete
+replacement or unambiguous field delta may preserve `Known`. That rule is useful
+only if the runtime can establish the event's relation to the snapshot. Tmux
+does not provide a revision or causal token shared by notifications and query
+replies. Stream3 therefore trades fewer `Known` states for one mechanical rule:
+an event may improve a retained value, but it cannot preserve freshness after a
+snapshot. This is an explicit correction, not an accidental divergence from
+[`stream2-syn2.glm-5-2.md`](/.design/command/stream2-syn2.glm-5-2.md#6-the-object-model--honest-projections)
+or
+[`stream2-syn2.gpt-5-6-terra.md`](/.design/command/stream2-syn2.gpt-5-6-terra.md#object-projections).
+
+`EventSpec` makes "relevant" decidable with a declared freshness scope:
+
+```rust
+enum FreshnessScope {
+    Object(ObjectKind, ObjectId),
+    Collection(ObjectKind),
+    Global,
+}
+```
+
+An event is relevant to object `id` when its declared scope names that object,
+its collection, or `Global`; schema-declared dependency effects are expanded to
+the affected collection. An event whose scope cannot be established is `Global`
+for freshness purposes. This is conservative by construction and gives replay
+fixtures an exact predicate to assert. `[inf]`
 
 ```rust
 pub enum ObjectState<T> {
@@ -652,6 +784,11 @@ the runtime cannot prove that a field-carrying event should be applied after the
 snapshot rather than represents an older state delivered later. It may retain
 the field as useful `Stale` data, but it cannot use it to retain `Known`.
 
+Outside a refresh fence, every relevant event transitions `Known(T)` to
+`Stale(T)`. A declared field effect may update the retained `T`, but its state
+remains `Stale`; an explicit removal remains the sole event that transitions to
+`Gone`. This gives the same rule before, during, and after a refresh.
+
 This is more conservative than applying `%window-renamed` or `%layout-change`
 and keeping a projection fresh. The current notification vocabulary includes
 both field-carrying events and bare invalidations, such as `%sessions-changed`
@@ -667,6 +804,17 @@ The store evicts only entries with no object handles, no active refresh fence,
 and no internal task depending on them. Eviction becomes `Unknown`, never an
 invented `Gone`. Tombstones use their own bounded LRU; once a tombstone is
 evicted, a future `observe(id)` starts from `Unknown` and performs a query.
+
+Before it submits a complete snapshot, `observe` or `refresh` reserves an entry
+slot and the catalog-declared maximum retained snapshot bytes. It may first evict
+only eligible inactive entries. If all entries are pinned or the declared
+snapshot bound exceeds `projection_bytes`, it returns
+`ObserveError::ProjectionBusy` and does not submit the query. A reply plan that
+emits more retained data than its declared bound is a catalog/decoder fault:
+the session marks the projection stale and rejects the update rather than
+exceeding the budget. Field-carrying events that would require additional
+unavailable projection capacity likewise preserve the existing value as
+`Stale`; they never evict a pinned entry or exceed the budget. `[inf]`
 
 This makes `Gone` useful while retained without converting a local, session
 scoped observation into an unbounded permanent identity registry. `[inf]`
@@ -752,17 +900,17 @@ protocol experiment falsifies the assumed enable/disable plan, change
 
 **Selected design baseline:**
 
-- [`stream2-syn2.glm-5-2.md`](stream2-syn2.glm-5-2.md) - selected
+- [`stream2-syn2.glm-5-2.md`](/.design/command/stream2-syn2.glm-5-2.md) - selected
   `SchemaCatalog`/`SessionRuntime` split; explicit `Draining`; bounded ingress;
   fallible projections; `collect` as request/response convenience.
-- [`stream2-syn2.gpt-5-6-terra.md`](stream2-syn2.gpt-5-6-terra.md) - parallel
+- [`stream2-syn2.gpt-5-6-terra.md`](/.design/command/stream2-syn2.gpt-5-6-terra.md) - parallel
   selected synthesis and replay conformance direction.
-- [`stream2-review.gpt-5-6-terra.md`](stream2-review.gpt-5-6-terra.md) - the
+- [`stream2-review.gpt-5-6-terra.md`](/.design/command/stream2-review.gpt-5-6-terra.md) - the
   separate lifetime/mutability boundary and the original three queue domains.
 
 **Command architecture foundation:**
 
-- [`proposal2-syn.glm-5-2.md`](proposal2-syn.glm-5-2.md) - structured
+- [`proposal2-syn.glm-5-2.md`](/.design/command/proposal2-syn.glm-5-2.md) - structured
   invocation, replay transport, version-as-data, and schema generation as the
   direction of travel.
 
