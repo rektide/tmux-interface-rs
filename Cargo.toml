@@ -106,7 +106,6 @@ serde = ["dep:serde"]
 #  * build control mode support
 #  * derive Serialize on control-mode reply/event types
 default = ["tmux_stable", "cmd_alias", "control_mode", "serde"]
-bytes = ["dep:bytes"]
 
 
 [dependencies]
