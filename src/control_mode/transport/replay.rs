@@ -173,6 +173,7 @@ impl<W: Write> ReplayTransport<W> {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -270,5 +271,44 @@ mod tests {
         let eof = replay.finish_input().unwrap();
         assert_eq!(eof.input, ReplayInputStatus::Eof);
         assert_eq!(eof.turn, TurnOutcome::Closed(CloseCause::Eof));
+    }
+
+    struct FailWriter;
+
+    impl Write for FailWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "replay failure"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failing_writer_is_an_explicit_fatal_replay_outcome() {
+        let (reader, driver) = limits();
+        let mut replay = ReplayTransport::new(reader, driver, FailWriter).unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let terminals = Arc::new(Mutex::new(Vec::new()));
+        let _request = replay
+            .admit(
+                Bytes::from_static(b"cmd\n"),
+                Box::new(RecordingRoute {
+                    lines,
+                    terminals: Arc::clone(&terminals),
+                }),
+            )
+            .unwrap();
+        replay.push(b"").unwrap();
+
+        assert!(matches!(
+            replay.pump_writer(),
+            Err(ReplayError::Driver(DriverError::WriterFailure))
+        ));
+        assert_eq!(
+            terminals.lock().unwrap()[0].kind,
+            CompletionKind::Closed(CloseCause::WriterFailure)
+        );
     }
 }
