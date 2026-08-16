@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -276,7 +277,7 @@ impl LineDecoder {
         })
         .expect("test line limits are valid");
         let budget = decoder.budget();
-        let mut output = Vec::new();
+        let mut output = VecDeque::new();
         let mut terminated = Vec::with_capacity(capacity);
         terminated.extend_from_slice(text.as_bytes());
         terminated.push(b'\n');
@@ -284,13 +285,13 @@ impl LineDecoder {
             .push(&terminated, &mut output)
             .expect("test line is valid UTF-8 input");
         assert_eq!(output.len(), 1);
-        (output.pop().unwrap(), budget)
+        (output.pop_back().unwrap(), budget)
     }
 
     pub(crate) fn push(
         &mut self,
         fragment: &[u8],
-        output: &mut Vec<TrackedLine>,
+        output: &mut VecDeque<TrackedLine>,
     ) -> Result<DecodeOutcome, InputError> {
         if self.eof && !fragment.is_empty() {
             return Err(InputError::InputAfterEof);
@@ -318,7 +319,7 @@ impl LineDecoder {
 
     pub(crate) fn finish(
         &mut self,
-        output: &mut Vec<TrackedLine>,
+        output: &mut VecDeque<TrackedLine>,
     ) -> Result<DecodeOutcome, InputError> {
         self.eof = true;
         self.emit_into(output)
@@ -327,7 +328,7 @@ impl LineDecoder {
     pub(crate) fn read_once<R: Read>(
         &mut self,
         reader: &mut R,
-        output: &mut Vec<TrackedLine>,
+        output: &mut VecDeque<TrackedLine>,
     ) -> Result<DecodeOutcome, InputError> {
         let pending = self.emit_into(output)?;
         if pending.status != DecodeStatus::Progress || pending.emitted != 0 {
@@ -396,7 +397,10 @@ impl LineDecoder {
         self.buffer = replacement;
     }
 
-    fn emit_into(&mut self, output: &mut Vec<TrackedLine>) -> Result<DecodeOutcome, InputError> {
+    fn emit_into(
+        &mut self,
+        output: &mut VecDeque<TrackedLine>,
+    ) -> Result<DecodeOutcome, InputError> {
         let complete_end = match self.buffer.iter().rposition(|byte| *byte == b'\n') {
             Some(newline) => newline + 1,
             None if self.eof && !self.buffer.is_empty() => self.buffer.len(),
@@ -448,14 +452,14 @@ impl LineDecoder {
             } else {
                 index
             };
-            output.push(TrackedLine {
+            output.push_back(TrackedLine {
                 chunk: Arc::clone(&chunk),
                 range: start..end,
             });
             start = index + 1;
         }
         if start < chunk.bytes.len() {
-            output.push(TrackedLine {
+            output.push_back(TrackedLine {
                 chunk,
                 range: start..complete_end,
             });
@@ -490,14 +494,14 @@ mod tests {
         }
     }
 
-    fn text(lines: &[TrackedLine]) -> Vec<&str> {
+    fn text(lines: &VecDeque<TrackedLine>) -> Vec<&str> {
         lines.iter().map(TrackedLine::as_str).collect()
     }
 
     #[test]
     fn fragmented_and_multi_line_input_preserves_tail() {
         let mut decoder = LineDecoder::new(limits()).unwrap();
-        let mut lines = Vec::new();
+        let mut lines = VecDeque::new();
         assert_eq!(decoder.push(b"al", &mut lines).unwrap().emitted, 0);
         let first = decoder.push(b"pha\nbeta\ngam", &mut lines).unwrap();
         assert_eq!(first.emitted, 2);
@@ -511,7 +515,7 @@ mod tests {
     #[test]
     fn empty_lines_and_crlf_are_stripped() {
         let mut decoder = LineDecoder::new(limits()).unwrap();
-        let mut lines = Vec::new();
+        let mut lines = VecDeque::new();
         decoder.push(b"\n\r\nvalue\r\n", &mut lines).unwrap();
         assert_eq!(text(&lines), ["", "", "value"]);
     }
@@ -519,14 +523,14 @@ mod tests {
     #[test]
     fn final_unterminated_eof_line_is_emitted() {
         let mut decoder = LineDecoder::new(limits()).unwrap();
-        let mut lines = Vec::new();
+        let mut lines = VecDeque::new();
         assert_eq!(decoder.push(b"tail", &mut lines).unwrap().emitted, 0);
         let outcome = decoder.finish(&mut lines).unwrap();
         assert_eq!(text(&lines), ["tail"]);
         assert_eq!(outcome.status, DecodeStatus::Eof);
 
         let mut empty = LineDecoder::new(limits()).unwrap();
-        assert_eq!(empty.finish(&mut Vec::new()).unwrap().emitted, 0);
+        assert_eq!(empty.finish(&mut VecDeque::new()).unwrap().emitted, 0);
     }
 
     #[test]
@@ -534,7 +538,7 @@ mod tests {
         let mut configured = limits();
         configured.max_line_bytes = 4;
         let mut decoder = LineDecoder::new(configured).unwrap();
-        let mut lines = Vec::new();
+        let mut lines = VecDeque::new();
         decoder.push(b"1234", &mut lines).unwrap();
         let length = decoder.buffer.len();
         let capacity = decoder.buffer.capacity();
@@ -550,7 +554,7 @@ mod tests {
     #[test]
     fn invalid_utf8_is_typed() {
         let mut decoder = LineDecoder::new(limits()).unwrap();
-        let mut lines = Vec::new();
+        let mut lines = VecDeque::new();
         assert!(matches!(
             decoder.push(&[0xff, b'\n'], &mut lines),
             Err(InputError::InvalidUtf8 { valid_up_to: 0 })
@@ -562,7 +566,7 @@ mod tests {
     fn one_chunk_is_charged_once_for_all_lines_and_slices() {
         let mut decoder = LineDecoder::new(limits()).unwrap();
         let budget = decoder.budget();
-        let mut lines = Vec::new();
+        let mut lines = VecDeque::new();
         decoder.push(b"alpha\nbeta\n", &mut lines).unwrap();
         let capacity = lines[0].allocation_capacity();
         assert_eq!(budget.used(), capacity);
@@ -581,10 +585,10 @@ mod tests {
     fn last_line_drop_releases_chunk_lease() {
         let mut decoder = LineDecoder::new(limits()).unwrap();
         let budget = decoder.budget();
-        let mut lines = Vec::new();
+        let mut lines = VecDeque::new();
         decoder.push(b"a\nb\n", &mut lines).unwrap();
         let capacity = lines[0].allocation_capacity();
-        let last = lines.pop().unwrap();
+        let last = lines.pop_back().unwrap();
         drop(lines);
         assert_eq!(budget.used(), capacity);
         drop(last);
@@ -597,11 +601,11 @@ mod tests {
         configured.max_retained_bytes = configured.initial_capacity;
         configured.max_buffered_bytes = configured.initial_capacity;
         let mut decoder = LineDecoder::new(configured).unwrap();
-        let mut first = Vec::new();
+        let mut first = VecDeque::new();
         decoder.push(b"first\n", &mut first).unwrap();
         assert_eq!(text(&first), ["first"]);
 
-        let mut second = Vec::new();
+        let mut second = VecDeque::new();
         let blocked = decoder.push(b"second\n", &mut second).unwrap();
         assert_eq!(blocked.status, DecodeStatus::Backpressured);
         assert!(second.is_empty());
@@ -632,7 +636,7 @@ mod tests {
             max_read: 2,
         };
         let mut found = Vec::new();
-        let mut lines = Vec::new();
+        let mut lines = VecDeque::new();
         loop {
             lines.clear();
             let outcome = decoder.read_once(&mut reader, &mut lines).unwrap();
@@ -653,7 +657,7 @@ mod tests {
         configured.max_buffered_bytes = 4;
         let mut decoder = LineDecoder::new(configured).unwrap();
         let mut reader = Cursor::new(b"a\nb\nc\n".to_vec());
-        let mut lines = Vec::new();
+        let mut lines = VecDeque::new();
         let mut found = Vec::new();
 
         loop {
@@ -675,10 +679,10 @@ mod tests {
         configured.max_retained_bytes = configured.initial_capacity;
         configured.max_buffered_bytes = configured.initial_capacity;
         let mut decoder = LineDecoder::new(configured).unwrap();
-        let mut retained = Vec::new();
+        let mut retained = VecDeque::new();
         decoder.push(b"first\n", &mut retained).unwrap();
 
-        let mut tail = Vec::new();
+        let mut tail = VecDeque::new();
         decoder.push(b"tail", &mut tail).unwrap();
         assert_eq!(
             decoder.finish(&mut tail).unwrap().status,
@@ -708,10 +712,10 @@ mod tests {
         configured.max_retained_bytes = configured.initial_capacity;
         configured.max_buffered_bytes = configured.initial_capacity;
         let mut decoder = LineDecoder::new(configured).unwrap();
-        let mut retained = Vec::new();
+        let mut retained = VecDeque::new();
         decoder.push(b"first\n", &mut retained).unwrap();
         let mut reader = Cursor::new(b"tail".to_vec());
-        let mut tail = Vec::new();
+        let mut tail = VecDeque::new();
 
         assert_eq!(
             decoder.read_once(&mut reader, &mut tail).unwrap().status,

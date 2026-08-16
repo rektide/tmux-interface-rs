@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::Write;
 
 use bytes::Bytes;
@@ -36,7 +37,7 @@ pub(crate) enum ReplayError {
 
 pub(crate) struct ReplayTransport<W: Write> {
     decoder: LineDecoder,
-    lines: Vec<TrackedLine>,
+    lines: VecDeque<TrackedLine>,
     lines_per_turn: usize,
     eof_seen: bool,
     driver: SessionDriverState,
@@ -53,7 +54,7 @@ impl<W: Write> ReplayTransport<W> {
         let (driver, writer) = SessionDriverState::new(driver).map_err(ReplayError::Driver)?;
         Ok(Self {
             decoder,
-            lines: Vec::new(),
+            lines: VecDeque::new(),
             lines_per_turn: DEFAULT_LINES_PER_TURN,
             eof_seen: false,
             driver,
@@ -87,6 +88,7 @@ impl<W: Write> ReplayTransport<W> {
 
     pub(crate) fn push(&mut self, fragment: &[u8]) -> Result<ReplayOutcome, ReplayError> {
         if self.driver.is_closed() {
+            self.lines.clear();
             let cause = self
                 .driver
                 .close_cause()
@@ -99,6 +101,7 @@ impl<W: Write> ReplayTransport<W> {
         let decode = match self.decoder.push(fragment, &mut self.lines) {
             Ok(outcome) => outcome,
             Err(error) => {
+                self.lines.clear();
                 self.driver.close(CloseCause::ProtocolError);
                 return Err(ReplayError::Input(error));
             }
@@ -107,9 +110,21 @@ impl<W: Write> ReplayTransport<W> {
     }
 
     pub(crate) fn finish_input(&mut self) -> Result<ReplayOutcome, ReplayError> {
+        if self.driver.is_closed() {
+            self.lines.clear();
+            let cause = self
+                .driver
+                .close_cause()
+                .expect("closed driver retains its first cause");
+            return Ok(ReplayOutcome {
+                input: ReplayInputStatus::Closed,
+                turn: TurnOutcome::Closed(cause),
+            });
+        }
         let outcome = match self.decoder.finish(&mut self.lines) {
             Ok(outcome) => outcome,
             Err(error) => {
+                self.lines.clear();
                 self.driver.close(CloseCause::ProtocolError);
                 return Err(ReplayError::Input(error));
             }
@@ -120,14 +135,20 @@ impl<W: Write> ReplayTransport<W> {
 
     pub(crate) fn pump_writer(&mut self) -> Result<PumpResult, ReplayError> {
         let result = self.writer.pump_once();
-        self.driver
-            .on_writer_result(result)
-            .map_err(ReplayError::Driver)?;
+        if let Err(error) = self.driver.on_writer_result(result) {
+            self.lines.clear();
+            return Err(ReplayError::Driver(error));
+        }
         Ok(result)
     }
 
     pub(crate) fn into_output(self) -> W {
         self.writer.into_inner()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_input_bytes(&self) -> usize {
+        self.decoder.budget().used()
     }
 
     fn process_turn(
@@ -136,15 +157,25 @@ impl<W: Write> ReplayTransport<W> {
     ) -> Result<ReplayOutcome, ReplayError> {
         let count = self.lines_per_turn.min(self.lines.len());
         for _ in 0..count {
-            // The vector retains its allocation, while removing the owned line
+            // The deque retains its allocation, while popping the owned line
             // promptly releases its tracked chunk when the route does not keep it.
-            let line = self.lines.remove(0);
-            self.driver.on_line(line).map_err(ReplayError::Driver)?;
+            let line = self
+                .lines
+                .pop_front()
+                .expect("turn count is bounded by pending lines");
+            if let Err(error) = self.driver.on_line(line) {
+                self.lines.clear();
+                return Err(ReplayError::Driver(error));
+            }
             if self.driver.is_closed() {
                 self.lines.clear();
+                let cause = self
+                    .driver
+                    .close_cause()
+                    .expect("closed driver retains its first cause");
                 return Ok(ReplayOutcome {
                     input: ReplayInputStatus::Closed,
-                    turn: TurnOutcome::Closed(CloseCause::Exit),
+                    turn: TurnOutcome::Closed(cause),
                 });
             }
         }
@@ -166,7 +197,13 @@ impl<W: Write> ReplayTransport<W> {
                 Some(DecodeStatus::Progress) | None => ReplayInputStatus::Progress,
             }
         };
-        let turn = self.driver.finish_turn().map_err(ReplayError::Driver)?;
+        let turn = match self.driver.finish_turn() {
+            Ok(turn) => turn,
+            Err(error) => {
+                self.lines.clear();
+                return Err(ReplayError::Driver(error));
+            }
+        };
         Ok(ReplayOutcome { input, turn })
     }
 }
@@ -273,6 +310,39 @@ mod tests {
         assert_eq!(eof.turn, TurnOutcome::Closed(CloseCause::Eof));
     }
 
+    #[test]
+    fn pending_line_leases_clear_on_protocol_and_input_failure() {
+        let (reader, driver) = limits();
+        let mut malformed = ReplayTransport::new(reader, driver, Vec::new())
+            .unwrap()
+            .with_lines_per_turn(1);
+        assert_eq!(
+            malformed
+                .push(b"outside\n%begin 1 1 0\nretained\n")
+                .unwrap()
+                .input,
+            ReplayInputStatus::LinesPending
+        );
+        assert!(malformed.retained_input_bytes() > 0);
+        assert!(matches!(
+            malformed.push(b""),
+            Err(ReplayError::Driver(DriverError::Protocol(_)))
+        ));
+        assert_eq!(malformed.retained_input_bytes(), 0);
+
+        let (reader, driver) = limits();
+        let mut invalid = ReplayTransport::new(reader, driver, Vec::new())
+            .unwrap()
+            .with_lines_per_turn(1);
+        invalid.push(b"outside\nretained\n").unwrap();
+        assert!(invalid.retained_input_bytes() > 0);
+        assert!(matches!(
+            invalid.push(&[0xff, b'\n']),
+            Err(ReplayError::Input(InputError::InvalidUtf8 { .. }))
+        ));
+        assert_eq!(invalid.retained_input_bytes(), 0);
+    }
+
     struct FailWriter;
 
     impl Write for FailWriter {
@@ -310,5 +380,35 @@ mod tests {
             terminals.lock().unwrap()[0].kind,
             CompletionKind::Closed(CloseCause::WriterFailure)
         );
+    }
+
+    #[test]
+    fn writer_failure_clears_pending_line_leases() {
+        let (reader, driver) = limits();
+        let mut replay = ReplayTransport::new(reader, driver, FailWriter)
+            .unwrap()
+            .with_lines_per_turn(1);
+        let _request = replay
+            .admit(
+                Bytes::from_static(b"cmd\n"),
+                Box::new(RecordingRoute {
+                    lines: Arc::new(Mutex::new(Vec::new())),
+                    terminals: Arc::new(Mutex::new(Vec::new())),
+                }),
+            )
+            .unwrap();
+        replay.push(b"outside\nretained\n").unwrap();
+        assert!(replay.retained_input_bytes() > 0);
+
+        assert!(matches!(
+            replay.pump_writer(),
+            Err(ReplayError::Driver(DriverError::WriterFailure))
+        ));
+        assert_eq!(replay.retained_input_bytes(), 0);
+        assert_eq!(
+            replay.push(b"").unwrap().turn,
+            TurnOutcome::Closed(CloseCause::WriterFailure)
+        );
+        assert_eq!(replay.retained_input_bytes(), 0);
     }
 }
