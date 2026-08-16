@@ -718,7 +718,7 @@ mod tests {
             .unwrap()
             .into_parts();
         let bytes = runtime.next_dispatch().unwrap().wire().len();
-        let (producer, _consumer) = outbound_queue(OutboundLimits {
+        let (producer, _consumer, _feedback) = outbound_queue(OutboundLimits {
             max_items: 1,
             max_bytes: bytes,
         });

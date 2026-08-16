@@ -23,7 +23,6 @@ pub(crate) struct SessionDriverLimits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DriverLimitsError {
     OutboundItemsBelowWire,
-    OutboundBytesBelowCommandBudget,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,24 +47,25 @@ pub(crate) enum DriverError {
     Protocol(ProtocolError),
     Dispatch(DispatchRequestError),
     WriterFailure,
+    CommandTooLarge { bytes: usize, max_bytes: usize },
     OutboundArithmeticOverflow,
     Closed(CloseCause),
 }
 
 pub(crate) struct DriverWriterResources {
     consumer: OutboundConsumer,
-    feedback: std::sync::Arc<WriterFeedback>,
 }
 
 impl DriverWriterResources {
     pub(crate) fn writer<W: io::Write>(self, output: W) -> OutboundWriter<W> {
-        OutboundWriter::new(output, self.consumer, self.feedback)
+        OutboundWriter::new(output, self.consumer)
     }
 }
 
 pub(crate) struct SessionDriverState {
     requests: RequestRuntime,
     outbound: OutboundProducer,
+    max_outbound_bytes: usize,
     writer_feedback: std::sync::Arc<WriterFeedback>,
     writer_error: Option<io::Error>,
     lifecycle: DriverLifecycle,
@@ -80,31 +80,24 @@ impl SessionDriverState {
                 DriverLimitsError::OutboundItemsBelowWire,
             ));
         }
-        if limits.outbound.max_bytes < limits.requests.max_command_bytes {
-            return Err(DriverError::InvalidLimits(
-                DriverLimitsError::OutboundBytesBelowCommandBudget,
-            ));
-        }
-        let (outbound, consumer) = outbound_queue(limits.outbound);
-        let writer_feedback = WriterFeedback::new();
+        let (outbound, consumer, writer_feedback) = outbound_queue(limits.outbound);
         Ok((
             Self {
                 requests: RequestRuntime::new(limits.requests),
                 outbound,
+                max_outbound_bytes: limits.outbound.max_bytes,
                 writer_feedback: std::sync::Arc::clone(&writer_feedback),
                 writer_error: None,
                 lifecycle: DriverLifecycle::Live,
             },
-            DriverWriterResources {
-                consumer,
-                feedback: writer_feedback,
-            },
+            DriverWriterResources { consumer },
         ))
     }
 
     pub(crate) fn replace_waker(&self, waker: Waker) {
         self.requests.replace_driver_waker(waker.clone());
-        self.writer_feedback.replace_waker(waker);
+        self.writer_feedback.replace_waker(waker.clone());
+        self.outbound.register_capacity_waker(waker);
     }
 
     pub(crate) fn bootstrap_startup(
@@ -127,6 +120,12 @@ impl SessionDriverState {
         self.check_fatal()?;
         self.requests.on_wake();
         self.ensure_live()?;
+        if wire.len() > self.max_outbound_bytes {
+            return Err(DriverError::CommandTooLarge {
+                bytes: wire.len(),
+                max_bytes: self.max_outbound_bytes,
+            });
+        }
         self.requests.admit(wire, route).map_err(DriverError::Admit)
     }
 
@@ -259,7 +258,9 @@ impl Drop for SessionDriverState {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::task::Wake;
 
     use super::*;
     use crate::control_mode::protocol::{CompletionKind, ProtocolLimits, TerminalRecord};
@@ -303,6 +304,19 @@ mod tests {
 
     fn line(text: &str) -> TrackedLine {
         LineDecoder::test_line(text).0
+    }
+
+    #[derive(Default)]
+    struct CountWake(AtomicUsize);
+
+    impl Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     #[test]
@@ -370,6 +384,79 @@ mod tests {
     }
 
     #[test]
+    fn writer_capacity_release_wakes_backpressured_driver() {
+        let (mut driver, resources) = SessionDriverState::new(limits(3, 2)).unwrap();
+        let mut requests = Vec::new();
+        for wire in [b'a', b'b', b'c'] {
+            let (route, _) = route();
+            requests.push(driver.admit(Bytes::from(vec![wire]), route).unwrap());
+        }
+        driver.finish_turn().unwrap();
+        driver.finish_turn().unwrap();
+        driver.on_line(line("%begin 1 1 0")).unwrap();
+        driver.on_line(line("%end 1 1 0")).unwrap();
+        assert_eq!(driver.finish_turn(), Ok(TurnOutcome::Backpressured));
+
+        let wake = Arc::new(CountWake::default());
+        driver.replace_waker(Waker::from(Arc::clone(&wake)));
+        let mut writer = resources.writer(Vec::new());
+        assert_eq!(writer.pump_once(), PumpResult::Wrote(requests[0].id()));
+
+        assert_eq!(wake.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            driver.finish_turn(),
+            Ok(TurnOutcome::Dispatched(requests[2].id()))
+        );
+        driver.close(CloseCause::DriverDropped);
+    }
+
+    #[test]
+    fn oversized_command_is_rejected_before_runtime_mutation() {
+        let mut configured = limits(2, 1);
+        configured.requests.max_command_bytes = 128;
+        configured.outbound.max_bytes = 3;
+        let (mut driver, _resources) = SessionDriverState::new(configured).unwrap();
+        let (route, terminals) = route();
+
+        assert!(matches!(
+            driver.admit(Bytes::from_static(b"four"), route),
+            Err(DriverError::CommandTooLarge {
+                bytes: 4,
+                max_bytes: 3,
+            })
+        ));
+        assert_eq!(driver.usage(), RuntimeUsage::default());
+        assert_eq!(driver.outbound_usage(), OutboundUsage::default());
+        assert!(terminals.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dropping_live_writer_wakes_and_fatally_closes_active_requests() {
+        let (mut driver, resources) = SessionDriverState::new(limits(2, 1)).unwrap();
+        let wake = Arc::new(CountWake::default());
+        driver.replace_waker(Waker::from(Arc::clone(&wake)));
+        let (route, terminals) = route();
+        let _request = driver.admit(Bytes::from_static(b"cmd"), route).unwrap();
+        drop(resources.writer(Vec::new()));
+
+        assert_eq!(wake.0.load(Ordering::SeqCst), 1);
+        assert_eq!(driver.on_wake(), Err(DriverError::WriterFailure));
+        assert_eq!(
+            driver.take_writer_error().unwrap().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        driver.close(CloseCause::Eof);
+        assert_eq!(driver.close_cause(), Some(CloseCause::WriterFailure));
+        assert_eq!(driver.usage(), RuntimeUsage::default());
+        assert_eq!(driver.outbound_usage(), OutboundUsage::default());
+        assert_eq!(terminals.lock().unwrap().len(), 1);
+        assert_eq!(
+            terminals.lock().unwrap()[0].kind,
+            CompletionKind::Closed(CloseCause::WriterFailure)
+        );
+    }
+
+    #[test]
     fn exact_exit_and_protocol_failure_converge_all_accounting() {
         for input in ["%exit", "%begin 1 1 0"] {
             let (mut driver, _writer) = SessionDriverState::new(limits(2, 1)).unwrap();
@@ -401,6 +488,76 @@ mod tests {
             assert!(terminals.iter().all(|value| {
                 value.lock().unwrap()[0].kind == CompletionKind::Closed(expected)
             }));
+        }
+    }
+
+    #[test]
+    fn fatal_matrix_completes_mixed_request_locations_once() {
+        for failure in ["eof", "exit", "writer", "protocol"] {
+            let mut configured = limits(4, 3);
+            configured.requests.protocol.max_accepted = 4;
+            configured.outbound.max_items = 3;
+            let (mut driver, resources) = SessionDriverState::new(configured).unwrap();
+            let (startup, startup_terminals) = route();
+            driver.bootstrap_startup(startup).unwrap();
+            let mut terminals = vec![startup_terminals];
+            driver.on_line(line("%begin 1 1 0")).unwrap();
+            driver.on_line(line("%end 1 1 0")).unwrap();
+            let mut requests = Vec::new();
+            for wire in [b'a', b'b', b'c', b'd'] {
+                let (route, route_terminals) = route();
+                terminals.push(route_terminals);
+                requests.push(driver.admit(Bytes::from(vec![wire]), route).unwrap());
+            }
+            for index in 0..2 {
+                let outcome = driver.finish_turn();
+                assert!(
+                    matches!(outcome, Ok(TurnOutcome::Dispatched(_))),
+                    "unexpected dispatch outcome at {index}: {:?}",
+                    outcome
+                );
+            }
+
+            let expected = match failure {
+                "eof" => {
+                    driver.on_line(line("%begin 2 2 0")).unwrap();
+                    driver.close(CloseCause::Eof);
+                    CloseCause::Eof
+                }
+                "exit" => {
+                    driver.on_line(line("%exit")).unwrap();
+                    CloseCause::Exit
+                }
+                "writer" => {
+                    driver.on_line(line("%begin 2 2 0")).unwrap();
+                    let mut writer = resources.writer(FailWriter);
+                    let result = writer.pump_once();
+                    assert_eq!(result, PumpResult::Fatal);
+                    assert_eq!(
+                        driver.on_writer_result(result),
+                        Err(DriverError::WriterFailure)
+                    );
+                    CloseCause::WriterFailure
+                }
+                "protocol" => {
+                    driver.on_line(line("%begin 2 2 0")).unwrap();
+                    assert!(matches!(
+                        driver.on_line(line("%begin 3 3 0")),
+                        Err(DriverError::Protocol(_))
+                    ));
+                    CloseCause::ProtocolError
+                }
+                _ => unreachable!(),
+            };
+
+            driver.close(CloseCause::DriverDropped);
+            assert_eq!(driver.close_cause(), Some(expected));
+            assert_eq!(driver.usage(), RuntimeUsage::default());
+            assert_eq!(driver.outbound_usage(), OutboundUsage::default());
+            assert!(terminals
+                .iter()
+                .all(|route_terminals| route_terminals.lock().unwrap().len() == 1));
+            drop(requests);
         }
     }
 

@@ -29,6 +29,7 @@ pub(crate) struct OutboundUsage {
 struct Shared {
     state: Mutex<State>,
     ready: Condvar,
+    feedback: Arc<WriterFeedback>,
 }
 
 struct State {
@@ -40,6 +41,9 @@ struct State {
     producers: usize,
     wake_pending: bool,
     consumer_waker: Option<Waker>,
+    capacity_waiting: bool,
+    capacity_wake_pending: bool,
+    capacity_waker: Option<Waker>,
 }
 
 pub(crate) struct OutboundProducer {
@@ -66,7 +70,10 @@ struct QueuedCommand {
     _permit: QueuePermit,
 }
 
-pub(crate) fn outbound_queue(limits: OutboundLimits) -> (OutboundProducer, OutboundConsumer) {
+pub(crate) fn outbound_queue(
+    limits: OutboundLimits,
+) -> (OutboundProducer, OutboundConsumer, Arc<WriterFeedback>) {
+    let feedback = WriterFeedback::new();
     let shared = Arc::new(Shared {
         state: Mutex::new(State {
             limits,
@@ -77,14 +84,19 @@ pub(crate) fn outbound_queue(limits: OutboundLimits) -> (OutboundProducer, Outbo
             producers: 1,
             wake_pending: false,
             consumer_waker: None,
+            capacity_waiting: false,
+            capacity_wake_pending: false,
+            capacity_waker: None,
         }),
         ready: Condvar::new(),
+        feedback: Arc::clone(&feedback),
     });
     (
         OutboundProducer {
             shared: Arc::clone(&shared),
         },
         OutboundConsumer { shared },
+        feedback,
     )
 }
 
@@ -109,6 +121,7 @@ impl OutboundProducer {
             .checked_add(1)
             .ok_or(ReserveError::ArithmeticOverflow)?;
         if items > state.limits.max_items {
+            state.capacity_waiting = true;
             return Err(ReserveError::ItemFull);
         }
         let used_bytes = state
@@ -117,6 +130,7 @@ impl OutboundProducer {
             .checked_add(bytes)
             .ok_or(ReserveError::ArithmeticOverflow)?;
         if used_bytes > state.limits.max_bytes {
+            state.capacity_waiting = true;
             return Err(ReserveError::ByteFull);
         }
         state.usage.items = items;
@@ -130,6 +144,22 @@ impl OutboundProducer {
 
     pub(crate) fn close(&self) {
         close_shared(&self.shared);
+    }
+
+    pub(crate) fn register_capacity_waker(&self, waker: Waker) {
+        let wake = {
+            let mut state = self.shared.state.lock().unwrap();
+            state.capacity_waker = Some(waker);
+            if state.capacity_wake_pending {
+                state.capacity_wake_pending = false;
+                state.capacity_waker.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(waker) = wake {
+            waker.wake();
+        }
     }
 
     /// Stops admission and discards commands not yet owned by the writer.
@@ -275,19 +305,26 @@ impl OutboundConsumer {
 
 impl Drop for OutboundConsumer {
     fn drop(&mut self) {
-        let queued = {
+        let (queued, unexpected) = {
             let mut state = self.shared.state.lock().unwrap();
             if !state.receiver_alive {
                 return;
             }
+            let unexpected = !state.closed;
             state.receiver_alive = false;
             state.closed = true;
             state.wake_pending = true;
             state.usage.queued = 0;
-            std::mem::take(&mut state.queue)
+            (std::mem::take(&mut state.queue), unexpected)
         };
         self.shared.ready.notify_all();
         drop(queued);
+        if unexpected {
+            self.shared.feedback.report_fatal(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "outbound writer disconnected while queue was live",
+            ));
+        }
     }
 }
 
@@ -308,9 +345,29 @@ fn close_shared(shared: &Shared) {
 }
 
 fn release(shared: &Shared, bytes: usize) {
-    let mut state = shared.state.lock().unwrap();
-    state.usage.items = state.usage.items.checked_sub(1).unwrap();
-    state.usage.bytes = state.usage.bytes.checked_sub(bytes).unwrap();
+    let wake = {
+        let mut state = shared.state.lock().unwrap();
+        state.usage.items = state.usage.items.checked_sub(1).unwrap();
+        state.usage.bytes = state.usage.bytes.checked_sub(bytes).unwrap();
+        if state.capacity_waiting {
+            state.capacity_waiting = false;
+            match state.capacity_waker.clone() {
+                Some(waker) => {
+                    state.capacity_wake_pending = false;
+                    Some(waker)
+                }
+                None => {
+                    state.capacity_wake_pending = true;
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(waker) = wake {
+        waker.wake();
+    }
 }
 
 pub(crate) struct WriterFeedback {
@@ -369,11 +426,8 @@ pub(crate) struct OutboundWriter<W: Write> {
 }
 
 impl<W: Write> OutboundWriter<W> {
-    pub(crate) fn new(
-        output: W,
-        consumer: OutboundConsumer,
-        feedback: Arc<WriterFeedback>,
-    ) -> Self {
+    pub(crate) fn new(output: W, consumer: OutboundConsumer) -> Self {
+        let feedback = Arc::clone(&consumer.shared.feedback);
         Self {
             output,
             consumer: Some(consumer),
@@ -476,14 +530,14 @@ mod tests {
 
     #[test]
     fn item_and_byte_saturation_are_typed_and_unchanged() {
-        let (producer, _consumer) = outbound_queue(limits(1, 3));
+        let (producer, _consumer, _feedback) = outbound_queue(limits(1, 3));
         let first = producer.try_reserve(2).unwrap();
         let baseline = producer.usage();
         assert_eq!(producer.try_reserve(1).err(), Some(ReserveError::ItemFull));
         assert_eq!(producer.usage(), baseline);
         drop(first);
 
-        let (producer, _consumer) = outbound_queue(limits(2, 3));
+        let (producer, _consumer, _feedback) = outbound_queue(limits(2, 3));
         let first = producer.try_reserve(2).unwrap();
         let baseline = producer.usage();
         assert_eq!(producer.try_reserve(2).err(), Some(ReserveError::ByteFull));
@@ -494,7 +548,7 @@ mod tests {
 
     #[test]
     fn arithmetic_overflow_is_typed_and_rolls_back() {
-        let (producer, _consumer) = outbound_queue(limits(2, usize::MAX));
+        let (producer, _consumer, _feedback) = outbound_queue(limits(2, usize::MAX));
         let first = producer.try_reserve(1).unwrap();
         let baseline = producer.usage();
         assert_eq!(
@@ -507,7 +561,7 @@ mod tests {
 
     #[test]
     fn unused_reservation_returns_both_capacities_once() {
-        let (producer, _consumer) = outbound_queue(limits(1, 5));
+        let (producer, _consumer, _feedback) = outbound_queue(limits(1, 5));
         let reservation = producer.try_reserve(5).unwrap();
         assert_eq!(
             producer.usage(),
@@ -520,6 +574,20 @@ mod tests {
         drop(reservation);
         assert_eq!(producer.usage(), OutboundUsage::default());
         assert!(producer.try_reserve(5).is_ok());
+    }
+
+    #[test]
+    fn capacity_release_before_registration_is_sticky() {
+        let (producer, _consumer, _feedback) = outbound_queue(limits(1, 1));
+        let reservation = producer.try_reserve(1).unwrap();
+        assert_eq!(producer.try_reserve(1).err(), Some(ReserveError::ItemFull));
+        drop(reservation);
+
+        let wake = Arc::new(CountWake(AtomicUsize::new(0)));
+        producer.register_capacity_waker(Waker::from(Arc::clone(&wake)));
+        producer.register_capacity_waker(Waker::from(Arc::clone(&wake)));
+
+        assert_eq!(wake.0.load(Ordering::SeqCst), 1);
     }
 
     #[derive(Default)]
@@ -555,8 +623,7 @@ mod tests {
 
     #[test]
     fn accounting_and_envelope_live_through_partial_write_and_flush() {
-        let (producer, consumer) = outbound_queue(limits(1, 3));
-        let feedback = WriterFeedback::new();
+        let (producer, consumer, _feedback) = outbound_queue(limits(1, 3));
         let mut store = CommandStore::new(3);
         let request = RequestId::from_parts(0, 1);
         publish(&producer, &mut store, request, b"abc");
@@ -568,7 +635,7 @@ mod tests {
             interrupt_once: true,
             ..ScriptWriter::default()
         };
-        let mut writer = OutboundWriter::new(output, consumer, feedback);
+        let mut writer = OutboundWriter::new(output, consumer);
         assert_eq!(writer.pump_once(), PumpResult::Wrote(request));
         assert_eq!(store.used_bytes(), 0);
         assert_eq!(producer.usage(), OutboundUsage::default());
@@ -580,7 +647,7 @@ mod tests {
 
     #[test]
     fn each_publication_is_written_once_in_fifo_order() {
-        let (producer, consumer) = outbound_queue(limits(2, 4));
+        let (producer, consumer, _feedback) = outbound_queue(limits(2, 4));
         let mut store = CommandStore::new(4);
         let first = RequestId::from_parts(0, 1);
         let second = RequestId::from_parts(1, 1);
@@ -594,7 +661,6 @@ mod tests {
                 ..ScriptWriter::default()
             },
             consumer,
-            WriterFeedback::new(),
         );
         assert_eq!(writer.pump_once(), PumpResult::Wrote(first));
         assert_eq!(writer.pump_once(), PumpResult::Wrote(second));
@@ -616,7 +682,7 @@ mod tests {
         let submitted = runtime
             .admit(Bytes::from_static(b"cmd"), Box::new(IgnoreRoute))
             .unwrap();
-        let (producer, consumer) = outbound_queue(limits(1, 3));
+        let (producer, consumer, _feedback) = outbound_queue(limits(1, 3));
         let bytes = runtime.command_bytes(submitted.id()).unwrap();
         let reservation = producer.try_reserve(bytes).unwrap();
 
@@ -630,7 +696,6 @@ mod tests {
                 ..ScriptWriter::default()
             },
             consumer,
-            WriterFeedback::new(),
         );
         assert_eq!(writer.pump_once(), PumpResult::Wrote(submitted.id()));
         assert_eq!(writer.into_inner().bytes, b"cmd");
@@ -650,8 +715,7 @@ mod tests {
 
     #[test]
     fn write_zero_is_fatal_sticky_closes_and_drains() {
-        let (producer, consumer) = outbound_queue(limits(2, 6));
-        let feedback = WriterFeedback::new();
+        let (producer, consumer, feedback) = outbound_queue(limits(2, 6));
         let mut store = CommandStore::new(6);
         publish(&producer, &mut store, RequestId::from_parts(0, 1), b"abc");
         publish(&producer, &mut store, RequestId::from_parts(1, 1), b"def");
@@ -661,7 +725,6 @@ mod tests {
                 ..ScriptWriter::default()
             },
             consumer,
-            Arc::clone(&feedback),
         );
 
         assert_eq!(writer.pump_once(), PumpResult::Fatal);
@@ -681,7 +744,7 @@ mod tests {
 
     #[test]
     fn close_and_publish_wakes_are_sticky() {
-        let (producer, consumer) = outbound_queue(limits(1, 1));
+        let (producer, consumer, _feedback) = outbound_queue(limits(1, 1));
         producer.close();
         let wake = Arc::new(CountWake(AtomicUsize::new(0)));
         consumer.register_waker(Waker::from(Arc::clone(&wake)));
@@ -691,7 +754,7 @@ mod tests {
 
     #[test]
     fn producer_and_consumer_teardown_are_idempotent_and_release_entries() {
-        let (producer, consumer) = outbound_queue(limits(1, 3));
+        let (producer, consumer, feedback) = outbound_queue(limits(1, 3));
         let clone = producer.clone();
         drop(producer);
         assert!(clone.try_reserve(1).is_ok());
@@ -702,13 +765,53 @@ mod tests {
         assert_eq!(store.used_bytes(), 0);
         assert_eq!(clone.usage(), OutboundUsage::default());
         assert_eq!(clone.try_reserve(1).err(), Some(ReserveError::Closed));
+        assert_eq!(
+            feedback.take_fatal().unwrap().kind(),
+            io::ErrorKind::BrokenPipe
+        );
         clone.close();
         clone.close();
     }
 
     #[test]
+    fn reservation_publish_after_concurrent_consumer_drop_reports_fatal_and_releases() {
+        let (producer, consumer, feedback) = outbound_queue(limits(1, 3));
+        let reservation = producer.try_reserve(3).unwrap();
+        let mut store = CommandStore::new(3);
+        let request = RequestId::from_parts(0, 1);
+        store.insert(request, Bytes::from_static(b"abc")).unwrap();
+        let wake = Arc::new(CountWake(AtomicUsize::new(0)));
+        feedback.replace_waker(Waker::from(Arc::clone(&wake)));
+
+        std::thread::spawn(move || drop(consumer)).join().unwrap();
+        reservation.publish(store.take_for_dispatch(request).unwrap());
+
+        assert_eq!(wake.0.load(Ordering::SeqCst), 1);
+        assert_eq!(producer.usage(), OutboundUsage::default());
+        assert_eq!(store.used_bytes(), 0);
+        assert_eq!(
+            feedback.take_fatal().unwrap().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn graceful_close_and_abort_do_not_report_writer_failure() {
+        for abort in [false, true] {
+            let (producer, consumer, feedback) = outbound_queue(limits(1, 1));
+            if abort {
+                producer.abort();
+            } else {
+                producer.close();
+            }
+            drop(consumer);
+            assert!(feedback.take_fatal().is_none());
+        }
+    }
+
+    #[test]
     fn abort_discards_queued_entries_and_releases_all_capacity() {
-        let (producer, consumer) = outbound_queue(limits(2, 6));
+        let (producer, consumer, _feedback) = outbound_queue(limits(2, 6));
         let mut store = CommandStore::new(6);
         publish(&producer, &mut store, RequestId::from_parts(0, 1), b"abc");
         publish(&producer, &mut store, RequestId::from_parts(1, 1), b"def");
@@ -719,14 +822,14 @@ mod tests {
         assert_eq!(producer.usage(), OutboundUsage::default());
         assert_eq!(store.used_bytes(), 0);
         assert!(matches!(producer.try_reserve(1), Err(ReserveError::Closed)));
-        let mut writer = OutboundWriter::new(Vec::new(), consumer, WriterFeedback::new());
+        let mut writer = OutboundWriter::new(Vec::new(), consumer);
         assert_eq!(writer.pump_once(), PumpResult::Closed);
         assert!(writer.into_inner().is_empty());
     }
 
     #[test]
     fn reservation_cannot_publish_after_abort() {
-        let (producer, consumer) = outbound_queue(limits(1, 3));
+        let (producer, consumer, _feedback) = outbound_queue(limits(1, 3));
         let reservation = producer.try_reserve(3).unwrap();
         let mut store = CommandStore::new(3);
         let request = RequestId::from_parts(0, 1);
@@ -737,13 +840,13 @@ mod tests {
 
         assert_eq!(producer.usage(), OutboundUsage::default());
         assert_eq!(store.used_bytes(), 0);
-        let mut writer = OutboundWriter::new(Vec::new(), consumer, WriterFeedback::new());
+        let mut writer = OutboundWriter::new(Vec::new(), consumer);
         assert_eq!(writer.pump_once(), PumpResult::Closed);
     }
 
     #[test]
     fn last_producer_drop_wakes_blocking_consumer() {
-        let (producer, consumer) = outbound_queue(limits(1, 1));
+        let (producer, consumer, _feedback) = outbound_queue(limits(1, 1));
         let joined = std::thread::spawn(move || matches!(consumer.blocking_pop(), Pop::Closed));
         drop(producer);
         assert!(joined.join().unwrap());
