@@ -1,9 +1,9 @@
 ---
 type: Design act (round 4 - state ownership)
-title: "control2 draft4 - small state holders around a narrow protocol core"
+title: "control2 design4 - small state holders around a narrow protocol core"
 description: A fourth control2 design act that preserves FIFO demux, real pipelining, dual admission bounds, the decoupled writer, Bytes-backed transport, and sync/async consumer parity while replacing the accumulating RuntimeCore with state holders sized by invariant and lifetime. Only framing and the request ledger remain transactionally coupled. Mailboxes, completion, cancellation, session gating, output demand, capabilities, subscriptions, and projections become peer systems with explicit effects. Driver-owned buffers, queues, Bytes, locks, condvars, and wakers stay outside the sans-IO cores.
-resource: /.design/control2/draft4.gpt56.md
-tags: [design, draft4, control-mode, sans-io, state-ownership, deep-modules, mailboxes, projections, pipelining]
+resource: /.design/control2/design4.gpt56.md
+tags: [design, design4, control-mode, sans-io, state-ownership, deep-modules, mailboxes, projections, pipelining]
 status: draft
 generated: { by: ai:gpt-5-6, at: 2026-08-16T00:00:00Z }
 verified: { by: unverified }
@@ -35,7 +35,7 @@ sources:
     author: ai:glm-5-2
 ---
 
-# control2 draft4 - small state holders around a narrow protocol core
+# control2 design4 - small state holders around a narrow protocol core
 
 ## 0. Assessment
 
@@ -82,11 +82,11 @@ This act makes a narrower selection:
 The result is not a flat collection of tiny types. It is a small set of deep
 modules, each with a reason to exist.
 
-## 1. What draft4 preserves and corrects
+## 1. What design4 preserves and corrects
 
 ### 1.1 Preserved without reopening
 
-Draft4 accepts the current behavioral posture:
+Design4 accepts the current behavioral posture:
 
 | decision | selection |
 |---|---|
@@ -310,7 +310,7 @@ objects scattered across mailbox and runtime state.
 ## 4. Per-request state is a small aggregate
 
 The prior mailbox combines four concerns because they share a request ID,
-not because they share an invariant. Draft4 keeps one allocation and one
+not because they share an invariant. Design4 keeps one allocation and one
 outer handle while naming the facets inside it.
 
 ```rust
@@ -387,7 +387,7 @@ terminator. `ProtocolEffect::CancelAcknowledged` owns that transition;
 
 ### 4.2 Completion retention without immortal mailboxes
 
-"Terminal survives handle drop" needs an ownership statement. Draft4 splits
+"Terminal survives handle drop" needs an ownership statement. Design4 splits
 the user-facing value into:
 
 ```rust
@@ -496,7 +496,7 @@ offer a unified view without creating a unified mutation lock.
 ## 6. Catalogs are composed knowledge, not mutable state
 
 The one-versus-three catalog argument mixed storage shape with lookup shape.
-Draft4 separates source domains but compiles a joined operation plan:
+Design4 separates source domains but compiles a joined operation plan:
 
 ```rust
 pub struct ProtocolKnowledge {
@@ -528,7 +528,7 @@ turning one `SchemaCatalog` into a dumping ground.
 
 ## 7. Buffer and driver ownership
 
-Draft4 retains design3's valuable rule: the driver owns bytes and the core
+Design4 retains design3's valuable rule: the driver owns bytes and the core
 borrows text. It tightens the complete ownership chain:
 
 | resource | owner | bound |
@@ -653,7 +653,7 @@ boundaries they wrap are real. Neither is architecturally canonical.
 
 ## 11. Falsification additions
 
-Draft4 carries forward F1-F35 from designs 2 and 3 where their behavioral
+Design4 carries forward F1-F35 from designs 2 and 3 where their behavioral
 claim still applies. It adds state-boundary tests:
 
 | # | trace | assertion |
@@ -716,21 +716,21 @@ actually been enforced.
   framing-plus-ledger transaction.
 - [`lay-of-the-land.md`](/.design/control2/lay-of-the-land.md) identifies the
   bilateral catalog/runtime split, two-sided sans-IO opportunity, honest
-  projection rules, and open state seams. Draft4 turns that map into explicit
+  projection rules, and open state seams. Design4 turns that map into explicit
   ownership boundaries.
 - [`design.m3.md`](/.design/control2/design.m3.md) gives the strongest prior
-  mailbox ownership vocabulary. Draft4 preserves its queue/terminal/cancel
+  mailbox ownership vocabulary. Design4 preserves its queue/terminal/cancel
   semantics while moving readiness machinery into an adapter and replacing
   ambiguous post-drop retention with `CompletionReceipt`.
 - [`design-syn0.ds4f.md`](/.design/control2/design-syn0.ds4f.md) establishes
-  FIFO demux, dual credits, strict framing, and the decoupled writer. Draft4
+  FIFO demux, dual credits, strict framing, and the decoupled writer. Design4
   retains those decisions but narrows their state owner.
 - [`design2.glm52.md`](/.design/control2/design2.glm52.md) establishes the
-  real-depth throughput posture and co-equal async surface. Draft4 keeps the
+  real-depth throughput posture and co-equal async surface. Design4 keeps the
   posture while removing outbound, output-demand, lifecycle, and projection
   state from `RuntimeCore`.
 - [`design3.glm52.md`](/.design/control2/design3.glm52.md) establishes
-  driver-owned `Bytes` and borrowed core actions. Draft4 completes that
+  driver-owned `Bytes` and borrowed core actions. Design4 completes that
   boundary with `CommandStore`, a scoped effect visitor, and an
   explicit rule that borrowed effects cannot escape the driver step.
 

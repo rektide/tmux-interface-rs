@@ -1,9 +1,9 @@
 ---
-type: Design act (draft4 — segmented sans-IO state)
-title: "control2 draft4 — the runtime as a composition of small state machines"
+type: Design act (round 4 — segmented sans-IO state)
+title: "control2 design4 — the runtime as a composition of small state machines"
 description: The fourth design act for the control2 wave. The substrate (FIFO demux), the posture (depth 8/32, decoupled writer, async co-equal), and the buffer strategy (Bytes wire type, borrowed core) are settled. What remains is the state-holding shape itself: RuntimeCore is sketched as a god struct owning eight concerns (framing, pending queue, two permit accounts, outbound, output demand, projections, lifecycle, limits) and MailboxCore<T> mixes four mutating concerns (queue, terminal, cancel, notify) — the sans-IO discipline's testability dividend is half-spent, and the mailbox's type parameter leaks into the runtime. This act segments each state-holding system into small, right-sized sans-IO machines: machines own state and invariants, the coordinator owns only sequencing, directives (not cross-calls) carry effects between them, and a type-erased MailboxSink registry makes the runtime compile without knowing any consumer T. The mailbox splits its four concerns into named sub-structures but keeps one lock, preserving the lost-wakeup invariant. Produces the machine inventory with per-machine event/directive interfaces, a state-ownership and lock-domain table, the coordinator fold, per-machine falsification harnesses (F36–F41) on top of the carried F1–F35 suite, and the deferral-ledger deltas this split causes.
-resource: /.design/control2/draft4.glm52.md
-tags: [design, draft4, control-mode, sans-io, state-machines, decomposition, segmentation, mailbox, registry, permits, zero-copy, falsification]
+resource: /.design/control2/design4.glm52.md
+tags: [design, design4, control-mode, sans-io, state-machines, decomposition, segmentation, mailbox, registry, permits, zero-copy, falsification]
 status: draft
 generated: { by: ai:glm-5-2, at: 2026-08-16T00:00:00Z }
 verified: { by: unverified }
@@ -43,7 +43,7 @@ sources:
     author: ai:glm-5-2
 ---
 
-# control2 draft4 — the runtime as a composition of small state machines
+# control2 design4 — the runtime as a composition of small state machines
 
 ## 0. Assessment: where the wave stands
 
@@ -866,8 +866,8 @@ Prior rounds in this wave:
 Sibling drafts of this wave (unread per wave discipline — independent
 outputs to be cross-compared in synthesis):
 
-- [`draft4.gpt56.md`](/.design/control2/draft4.gpt56.md)
-- [`draft4.gpt56s.md`](/.design/control2/draft4.gpt56s.md)
+- [`design4.gpt56.md`](/.design/control2/design4.gpt56.md)
+- [`design4.gpt56s.md`](/.design/control2/design4.gpt56s.md)
 
 Orientation:
 

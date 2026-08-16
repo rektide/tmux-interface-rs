@@ -1,9 +1,9 @@
 ---
 type: Design act (round 4 — state segmentation)
-title: "control2 draft4 — right-sized state cells under one sans-IO coordinator"
+title: "control2 design4 — right-sized state cells under one sans-IO coordinator"
 description: A fourth design act for the control2 wave. Rounds 1-3 converged the substrate (FIFO demux with command-number verification, dual permits, two sans-IO cores, three-state cancel, attach-as-barrier, zero-copy Bytes receive path) but left every runtime-side concern inside one monolithic RuntimeCore — eight-plus distinct state machines (framing, reply ledger, admission, lifecycle, output demand, subscriptions, projections, outbound queue) sharing one struct and one transition function. This act's contribution is structural: segment the state-holding systems into independently-owned, independently-testable, independently-bounded cells, composed by a stateless coordinator that owns the cells and nothing else. Each cell is small (a handful of fields, an enumerable state set), sans-IO by construction, single-writer by discipline (no interior locks anywhere in the runtime core), and falsifiable by its own micro-harness plus the wave's carried replay matrix. Produces the State Register (a total accounting of every mutable field in the system, its owner, its mutators, and its bound), the cell inventory with per-cell contracts, the composition and borrow-threading rules that keep design3's zero-copy path intact, a revised build order where each slice ships whole cells, and the independence test — the falsifier for the segmentation itself.
-resource: /.design/control2/draft4.gpt56s.md
-tags: [design, draft4, control-mode, sans-io, state-segmentation, state-cells, coordinator, single-writer, zero-copy, build-order, falsification]
+resource: /.design/control2/design4.gpt56s.md
+tags: [design, design4, control-mode, sans-io, state-segmentation, state-cells, coordinator, single-writer, zero-copy, build-order, falsification]
 status: draft
 generated: { by: ai:gpt-5.6-sol, at: 2026-08-16T00:00:00Z }
 verified: { by: unverified }
@@ -55,7 +55,7 @@ sources:
     author: ai:glm-5-2
 ---
 
-# control2 draft4 — right-sized state cells under one sans-IO coordinator
+# control2 design4 — right-sized state cells under one sans-IO coordinator
 
 ## 0. Situation: what this wave has, and what it still lacks
 
