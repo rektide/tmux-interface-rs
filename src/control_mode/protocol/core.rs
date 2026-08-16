@@ -3,8 +3,9 @@ use super::framing::{FramingCore, FramingError, FramingEvent, NumberDiscontinuit
 use super::ledger::CreditUsage;
 use super::ledger::{
     AdmitError, BeginError, BodyResult, BootstrapError, CancelResult, CloseResult, DeliveryState,
-    DiscardReason, DispatchError, ProtocolLimits, RequestId, RequestLedger, TerminalResult,
+    DiscardReason, DispatchError, ProtocolLimits, RequestLedger, TerminalResult,
 };
+use crate::control_mode::request::RequestId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CompletionKind {

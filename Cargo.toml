@@ -92,7 +92,7 @@ cmd_alias = []
 # notification/output handler traits. Off => the control_mode module is not
 # compiled and its deps are not pulled in. Non-control (CLI command builder)
 # use is unaffected either way.
-control_mode = ["dep:bitflags", "dep:shlex"]
+control_mode = ["dep:bitflags", "dep:bytes", "dep:shlex"]
 
 # derive serde::Serialize on control-mode reply types (Pane, Window, Session,
 # Client, Buffer, OptionEntry, KeyBinding), PaneOutput, and Notification, so
@@ -106,11 +106,13 @@ serde = ["dep:serde"]
 #  * build control mode support
 #  * derive Serialize on control-mode reply/event types
 default = ["tmux_stable", "cmd_alias", "control_mode", "serde"]
+bytes = ["dep:bytes"]
 
 
 [dependencies]
 # control-mode interest mask (NotificationSet). Only required by control mode.
 bitflags = { version = "2", optional = true }
+bytes = { version = "1.12.1", optional = true }
 # Serialize derives on control-mode reply/event types. Only required by the
 # `serde` feature.
 serde = { version = "1", features = ["derive"], optional = true }

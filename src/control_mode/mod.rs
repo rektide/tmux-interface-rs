@@ -34,6 +34,8 @@ pub mod parser;
 // Its private API is exercised directly by focused tests until that transport lands.
 #[allow(dead_code)]
 pub(crate) mod protocol;
+#[allow(dead_code)]
+pub(crate) mod request;
 pub mod session;
 pub mod typed;
 

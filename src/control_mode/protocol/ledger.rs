@@ -1,14 +1,7 @@
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct RequestId(u64);
-
-impl RequestId {
-    pub(super) fn new(value: u64) -> Self {
-        Self(value)
-    }
-}
+use crate::control_mode::request::RequestId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ProtocolLimits {
