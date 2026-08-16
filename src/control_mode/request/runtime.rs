@@ -1,3 +1,8 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::task::Waker;
+
 use bytes::Bytes;
 
 use crate::control_mode::protocol::{
@@ -6,8 +11,8 @@ use crate::control_mode::protocol::{
 };
 
 use super::{
-    CommandEnvelope, CommandStore, CommandStoreError, RegistryError, RequestId, RequestRegistry,
-    RequestRoute,
+    CancelHandle, CommandEnvelope, CommandStore, CommandStoreError, DriverWaker, RegistryError,
+    RequestControl, RequestId, RequestLifecycle, RequestRegistry, RequestRoute, SubmittedRequest,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +34,7 @@ pub(crate) enum AdmitRequestError {
 pub(crate) enum DispatchRequestError {
     Command(CommandStoreError),
     Protocol(CommitDispatchError),
+    Cancelled,
 }
 
 pub(crate) trait OutboundReservation {
@@ -41,6 +47,11 @@ pub(crate) struct RequestRuntime {
     routes: RequestRegistry,
     retirements: Vec<RequestId>,
     route_retirement: Option<DeliveryRetirement>,
+    cancel_observed: Vec<RequestId>,
+    cancel_sender: std::sync::mpsc::SyncSender<RequestId>,
+    cancel_receiver: Receiver<RequestId>,
+    scan_needed: Arc<AtomicBool>,
+    driver_waker: Arc<DriverWaker>,
 }
 
 impl RequestRuntime {
@@ -50,12 +61,18 @@ impl RequestRuntime {
             .max_accepted
             .checked_add(limits.protocol.max_wire)
             .expect("request registry capacity overflow");
+        let (cancel_sender, cancel_receiver) = sync_channel(limits.protocol.max_accepted.min(8));
         Self {
             protocol: ProtocolCore::new(limits.protocol),
             commands: CommandStore::new(limits.max_command_bytes),
             routes: RequestRegistry::new(max_routes),
             retirements: Vec::new(),
             route_retirement: None,
+            cancel_observed: Vec::new(),
+            cancel_sender,
+            cancel_receiver,
+            scan_needed: Arc::new(AtomicBool::new(false)),
+            driver_waker: Arc::new(DriverWaker::new()),
         }
     }
 
@@ -63,10 +80,12 @@ impl RequestRuntime {
         &mut self,
         wire: Bytes,
         route: Box<dyn RequestRoute>,
-    ) -> Result<RequestId, AdmitRequestError> {
+    ) -> Result<SubmittedRequest, AdmitRequestError> {
+        self.reconcile_cancellations();
+        let control = Arc::new(RequestControl::new());
         let request = self
             .routes
-            .insert(route)
+            .insert(route, Arc::clone(&control))
             .map_err(AdmitRequestError::Registry)?;
         if let Err(error) = self.commands.insert(request, wire) {
             self.routes
@@ -85,7 +104,16 @@ impl RequestRuntime {
                 .expect("admission owns the inserted route");
             return Err(AdmitRequestError::Protocol(error));
         }
-        Ok(request)
+        Ok(SubmittedRequest::new(
+            request,
+            CancelHandle::new(
+                request,
+                control,
+                self.cancel_sender.clone(),
+                Arc::clone(&self.scan_needed),
+                Arc::clone(&self.driver_waker),
+            ),
+        ))
     }
 
     /// The caller acquires outbound capacity before entering this transition.
@@ -96,15 +124,22 @@ impl RequestRuntime {
         request: RequestId,
         reservation: R,
     ) -> Result<(), DispatchRequestError> {
+        self.reconcile_cancellations();
         let envelope = self
             .commands
             .take_for_dispatch(request)
             .map_err(DispatchRequestError::Command)?;
+        self.reconcile_cancellations();
+        if self.routes.control(request).is_none() {
+            drop(envelope);
+            return Err(DispatchRequestError::Cancelled);
+        }
         let result = {
             let mut visitor = RuntimeVisitor {
                 routes: &mut self.routes,
                 retirements: &mut self.retirements,
                 route_retirement: &mut self.route_retirement,
+                cancel_observed: &mut self.cancel_observed,
             };
             self.protocol.commit_dispatch(request, &mut visitor)
         };
@@ -118,19 +153,23 @@ impl RequestRuntime {
     }
 
     pub(crate) fn on_line(&mut self, line: &str) -> Result<(), ProtocolError> {
+        self.reconcile_cancellations();
         let result = {
             let mut visitor = RuntimeVisitor {
                 routes: &mut self.routes,
                 retirements: &mut self.retirements,
                 route_retirement: &mut self.route_retirement,
+                cancel_observed: &mut self.cancel_observed,
             };
             self.protocol.push_line(line, &mut visitor)
         };
+        self.reconcile_observed_cancellations();
         if let Ok(Some(retirement)) = result {
             let mut visitor = RuntimeVisitor {
                 routes: &mut self.routes,
                 retirements: &mut self.retirements,
                 route_retirement: &mut self.route_retirement,
+                cancel_observed: &mut self.cancel_observed,
             };
             self.protocol.retire_delivery(retirement, &mut visitor);
         }
@@ -138,16 +177,12 @@ impl RequestRuntime {
         result.map(|_| ())
     }
 
-    pub(crate) fn cancel(&mut self, request: RequestId) {
-        {
-            let mut visitor = RuntimeVisitor {
-                routes: &mut self.routes,
-                retirements: &mut self.retirements,
-                route_retirement: &mut self.route_retirement,
-            };
-            self.protocol.cancel(request, &mut visitor);
-        }
-        self.reconcile_retirements();
+    pub(crate) fn replace_driver_waker(&self, waker: Waker) {
+        self.driver_waker.replace(waker);
+    }
+
+    pub(crate) fn on_wake(&mut self) {
+        self.reconcile_cancellations();
     }
 
     pub(crate) fn close(&mut self, cause: CloseCause) {
@@ -156,10 +191,56 @@ impl RequestRuntime {
                 routes: &mut self.routes,
                 retirements: &mut self.retirements,
                 route_retirement: &mut self.route_retirement,
+                cancel_observed: &mut self.cancel_observed,
             };
             self.protocol.close(cause, &mut visitor);
         }
         self.reconcile_retirements();
+    }
+
+    fn reconcile_cancellations(&mut self) {
+        loop {
+            while let Ok(request) = self.cancel_receiver.try_recv() {
+                self.reconcile_cancellation(request);
+            }
+
+            if self.scan_needed.swap(false, Ordering::AcqRel) {
+                for request in self.routes.requested() {
+                    self.reconcile_cancellation(request);
+                }
+                continue;
+            }
+
+            match self.cancel_receiver.try_recv() {
+                Ok(request) => self.reconcile_cancellation(request),
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+        self.reconcile_retirements();
+    }
+
+    fn reconcile_observed_cancellations(&mut self) {
+        let observed = std::mem::take(&mut self.cancel_observed);
+        for request in observed {
+            self.reconcile_cancellation(request);
+        }
+        self.reconcile_cancellations();
+    }
+
+    fn reconcile_cancellation(&mut self, request: RequestId) {
+        let Some(control) = self.routes.control(request) else {
+            return;
+        };
+        if control.lifecycle() != RequestLifecycle::Requested {
+            return;
+        }
+        let mut visitor = RuntimeVisitor {
+            routes: &mut self.routes,
+            retirements: &mut self.retirements,
+            route_retirement: &mut self.route_retirement,
+            cancel_observed: &mut self.cancel_observed,
+        };
+        self.protocol.cancel(request, &mut visitor);
     }
 
     fn reconcile_retirements(&mut self) {
@@ -190,12 +271,21 @@ struct RuntimeVisitor<'state> {
     routes: &'state mut RequestRegistry,
     retirements: &'state mut Vec<RequestId>,
     route_retirement: &'state mut Option<DeliveryRetirement>,
+    cancel_observed: &'state mut Vec<RequestId>,
 }
 
 impl EffectVisitor for RuntimeVisitor<'_> {
     fn visit(&mut self, effect: ProtocolEffect<'_>) {
         match effect {
             ProtocolEffect::RouteBody { request, line } => {
+                if self
+                    .routes
+                    .control(request)
+                    .is_some_and(|control| control.lifecycle() == RequestLifecycle::Requested)
+                {
+                    self.cancel_observed.push(request);
+                    return;
+                }
                 if let Some(route) = self.routes.get_mut(request) {
                     if let super::RouteFeedback::Retire(reason) = route.on_body(line) {
                         assert!(
@@ -206,14 +296,31 @@ impl EffectVisitor for RuntimeVisitor<'_> {
                     }
                 }
             }
-            ProtocolEffect::Complete { request, terminal } => {
+            ProtocolEffect::Complete {
+                request,
+                mut terminal,
+            } => {
+                let Some(control) = self.routes.control(request) else {
+                    return;
+                };
+                match control.terminalize() {
+                    RequestLifecycle::Requested | RequestLifecycle::Acknowledged => {
+                        terminal.kind = crate::control_mode::protocol::CompletionKind::Cancelled;
+                    }
+                    RequestLifecycle::Open => {}
+                    RequestLifecycle::Terminal => return,
+                }
                 if let Some(route) = self.routes.get_mut(request) {
                     route.on_terminal(terminal);
                 }
             }
             ProtocolEffect::RetireLocal(request) => self.retirements.push(request),
+            ProtocolEffect::CancelAcknowledged(request) => {
+                if let Some(control) = self.routes.control(request) {
+                    control.acknowledge();
+                }
+            }
             ProtocolEffect::Dispatch(_)
-            | ProtocolEffect::CancelAcknowledged(_)
             | ProtocolEffect::OutsideLine(_)
             | ProtocolEffect::Diagnostic(_)
             | ProtocolEffect::Close(_) => {}
@@ -239,6 +346,7 @@ struct RuntimeUsage {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::task::Wake;
 
     use super::*;
     use crate::control_mode::command::Command;
@@ -300,6 +408,18 @@ mod tests {
         }
     }
 
+    struct CountWake(AtomicUsize);
+
+    impl Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     fn dispatch(
         runtime: &mut RequestRuntime,
         request: RequestId,
@@ -341,7 +461,7 @@ mod tests {
     fn admission_rolls_back_protocol_failure() {
         let mut runtime = RequestRuntime::new(limits(1, 1));
         let (first_route, _, _) = recording_route();
-        runtime
+        let _first = runtime
             .admit(Bytes::from_static(b"one"), first_route)
             .unwrap();
         let baseline = runtime.usage();
@@ -375,7 +495,7 @@ mod tests {
         let first = runtime
             .admit(Bytes::from_static(b"one"), first_route)
             .unwrap();
-        let first_envelopes = dispatch(&mut runtime, first);
+        let first_envelopes = dispatch(&mut runtime, first.id());
         let (second_route, _, _) = recording_route();
         let second = runtime
             .admit(Bytes::from_static(b"two"), second_route)
@@ -385,7 +505,7 @@ mod tests {
 
         assert!(matches!(
             runtime.dispatch_into_reserved(
-                second,
+                second.id(),
                 Reservation {
                     released: Arc::clone(&released),
                     published: Arc::clone(&published),
@@ -415,7 +535,7 @@ mod tests {
         let request = runtime.admit(Bytes::from_static(b"cmd"), route).unwrap();
         let published = Arc::new(AtomicUsize::new(0));
         runtime
-            .dispatch_into_reserved(request, Reservation(Arc::clone(&published)))
+            .dispatch_into_reserved(request.id(), Reservation(Arc::clone(&published)))
             .unwrap();
 
         assert_eq!(published.load(Ordering::SeqCst), 1);
@@ -428,7 +548,7 @@ mod tests {
         let mut runtime = RequestRuntime::new(limits(1, 1));
         let (route, lines, terminals) = recording_route();
         let request = runtime.admit(Bytes::from_static(b"cmd"), route).unwrap();
-        let envelopes = dispatch(&mut runtime, request);
+        let envelopes = dispatch(&mut runtime, request.id());
 
         for line in ["%begin 1 10 0", "alpha", "beta", "%end 1 10 0"] {
             runtime.on_line(line).unwrap();
@@ -457,7 +577,7 @@ mod tests {
         let request = runtime
             .admit(Bytes::from_static(b"cmd"), Box::new(route))
             .unwrap();
-        let envelopes = dispatch(&mut runtime, request);
+        let envelopes = dispatch(&mut runtime, request.id());
 
         for line in ["%begin 1 10 0", "alpha", "%end 1 10 0"] {
             runtime.on_line(line).unwrap();
@@ -498,7 +618,7 @@ mod tests {
         let request = runtime
             .admit(Bytes::from_static(b"cmd"), Box::new(route))
             .unwrap();
-        let envelopes = dispatch(&mut runtime, request);
+        let envelopes = dispatch(&mut runtime, request.id());
         runtime.on_line("%begin 1 1 0").unwrap();
         runtime.on_line("12345678").unwrap();
         runtime.on_line("x").unwrap();
@@ -548,7 +668,7 @@ mod tests {
                     }),
                 )
                 .unwrap();
-            let envelopes = dispatch(&mut runtime, request);
+            let envelopes = dispatch(&mut runtime, request.id());
 
             runtime.on_line("%begin 1 1 0").unwrap();
             runtime.on_line("rejected").unwrap();
@@ -572,28 +692,38 @@ mod tests {
         let mut runtime = RequestRuntime::new(limits(2, 2));
         for _ in 0..2 {
             let (route, _, _) = recording_route();
-            let request = runtime.admit(Bytes::from_static(b"x"), route).unwrap();
+            let (request, cancel) = runtime
+                .admit(Bytes::from_static(b"x"), route)
+                .unwrap()
+                .into_parts();
             drop(dispatch(&mut runtime, request));
-            runtime.cancel(request);
+            cancel.cancel();
+            runtime.on_wake();
         }
         assert_eq!(runtime.usage().wire, 2);
         assert_eq!(runtime.usage().accepted, 0);
 
+        let mut live = Vec::new();
         for _ in 0..2 {
             let (route, _, _) = recording_route();
-            assert!(runtime.admit(Bytes::from_static(b"y"), route).is_ok());
+            live.push(runtime.admit(Bytes::from_static(b"y"), route).unwrap());
         }
         assert_eq!(runtime.usage().routes, 4);
         assert_eq!(runtime.usage().accepted, 2);
         assert_eq!(runtime.usage().wire, 2);
+        drop(live);
     }
 
     #[test]
     fn waiting_cancel_retires_route_command_and_credit_immediately() {
         let mut runtime = RequestRuntime::new(limits(1, 1));
         let (route, _, terminals) = recording_route();
-        let request = runtime.admit(Bytes::from_static(b"cmd"), route).unwrap();
-        runtime.cancel(request);
+        let (_request, cancel) = runtime
+            .admit(Bytes::from_static(b"cmd"), route)
+            .unwrap()
+            .into_parts();
+        cancel.cancel();
+        runtime.on_wake();
 
         assert_eq!(terminals.lock().unwrap()[0].kind, CompletionKind::Cancelled);
         assert_eq!(runtime.usage(), RuntimeUsage::default());
@@ -607,6 +737,204 @@ mod tests {
             runtime.admit(Bytes::from(vec![command]), route).unwrap();
         }
         runtime.close(CloseCause::Eof);
+        assert_eq!(runtime.usage(), RuntimeUsage::default());
+    }
+
+    #[test]
+    fn priority_lane_overflow_scans_every_live_request() {
+        let mut configured = limits(12, 1);
+        configured.max_command_bytes = 12;
+        let mut runtime = RequestRuntime::new(configured);
+        let mut cancels = Vec::new();
+        let mut terminals = Vec::new();
+
+        for _ in 0..12 {
+            let (route, _, route_terminals) = recording_route();
+            let (_, cancel) = runtime
+                .admit(Bytes::from_static(b"x"), route)
+                .unwrap()
+                .into_parts();
+            cancels.push(cancel);
+            terminals.push(route_terminals);
+        }
+        for cancel in &cancels {
+            cancel.cancel();
+        }
+
+        runtime.on_wake();
+
+        assert_eq!(runtime.usage(), RuntimeUsage::default());
+        assert!(terminals.iter().all(|terminal| {
+            terminal.lock().unwrap().as_slice()
+                == [TerminalRecord {
+                    command_number: None,
+                    kind: CompletionKind::Cancelled,
+                }]
+        }));
+    }
+
+    #[test]
+    fn duplicate_cancel_wakes_enqueues_and_completes_once() {
+        let mut runtime = RequestRuntime::new(limits(1, 1));
+        let wake = Arc::new(CountWake(AtomicUsize::new(0)));
+        runtime.replace_driver_waker(Waker::from(Arc::clone(&wake)));
+        let (route, _, terminals) = recording_route();
+        let (_, cancel) = runtime
+            .admit(Bytes::from_static(b"x"), route)
+            .unwrap()
+            .into_parts();
+
+        cancel.cancel();
+        cancel.cancel();
+        runtime.on_wake();
+        drop(cancel);
+        runtime.on_wake();
+
+        assert_eq!(wake.0.load(Ordering::SeqCst), 1);
+        assert_eq!(terminals.lock().unwrap().len(), 1);
+        assert_eq!(runtime.usage(), RuntimeUsage::default());
+    }
+
+    #[test]
+    fn terminal_handle_and_stale_id_do_not_cancel_reused_slot() {
+        let mut runtime = RequestRuntime::new(limits(1, 1));
+        let (first_route, _, first_terminals) = recording_route();
+        let (first, first_cancel) = runtime
+            .admit(Bytes::from_static(b"x"), first_route)
+            .unwrap()
+            .into_parts();
+        let first_envelopes = dispatch(&mut runtime, first);
+        runtime.on_line("%begin 1 1 0").unwrap();
+        runtime.on_line("%end 1 1 0").unwrap();
+        first_envelopes.lock().unwrap().clear();
+        first_cancel.cancel();
+
+        let (second_route, _, second_terminals) = recording_route();
+        let second = runtime
+            .admit(Bytes::from_static(b"y"), second_route)
+            .unwrap();
+        assert_eq!(first.slot(), second.id().slot());
+        assert_ne!(first.generation(), second.id().generation());
+        runtime.on_wake();
+        let second_envelopes = dispatch(&mut runtime, second.id());
+        runtime.on_line("%begin 2 2 0").unwrap();
+        runtime.on_line("%end 2 2 0").unwrap();
+        second_envelopes.lock().unwrap().clear();
+
+        assert_eq!(first_terminals.lock().unwrap()[0].kind, CompletionKind::End);
+        assert_eq!(
+            second_terminals.lock().unwrap()[0].kind,
+            CompletionKind::End
+        );
+        assert_eq!(runtime.usage(), RuntimeUsage::default());
+    }
+
+    #[test]
+    fn dispatched_no_body_cancel_progresses_on_wake() {
+        let mut runtime = RequestRuntime::new(limits(1, 1));
+        let (route, _, terminals) = recording_route();
+        let (request, cancel) = runtime
+            .admit(Bytes::from_static(b"x"), route)
+            .unwrap()
+            .into_parts();
+        let envelopes = dispatch(&mut runtime, request);
+
+        cancel.cancel();
+        runtime.on_wake();
+        assert_eq!(runtime.usage().accepted, 0);
+        assert_eq!(runtime.usage().wire, 1);
+        assert!(terminals.lock().unwrap().is_empty());
+
+        runtime.on_line("%begin 1 1 0").unwrap();
+        runtime.on_line("%end 1 1 0").unwrap();
+        assert_eq!(terminals.lock().unwrap()[0].kind, CompletionKind::Cancelled);
+        envelopes.lock().unwrap().clear();
+        assert_eq!(runtime.usage(), RuntimeUsage::default());
+    }
+
+    #[test]
+    fn cancellation_visible_before_dispatch_prevents_publication() {
+        let mut runtime = RequestRuntime::new(limits(1, 1));
+        let (route, _, terminals) = recording_route();
+        let (request, cancel) = runtime
+            .admit(Bytes::from_static(b"x"), route)
+            .unwrap()
+            .into_parts();
+        cancel.cancel();
+        let published = Arc::new(Mutex::new(Vec::new()));
+
+        assert!(matches!(
+            runtime.dispatch_into_reserved(request, Published(Arc::clone(&published))),
+            Err(DispatchRequestError::Command(
+                CommandStoreError::MissingEnvelope
+            ))
+        ));
+        assert!(published.lock().unwrap().is_empty());
+        assert_eq!(terminals.lock().unwrap()[0].kind, CompletionKind::Cancelled);
+        assert_eq!(runtime.usage(), RuntimeUsage::default());
+    }
+
+    #[test]
+    fn active_fast_path_suppresses_body_before_lane_drain() {
+        let mut runtime = RequestRuntime::new(limits(1, 1));
+        let (route, lines, terminals) = recording_route();
+        let (request, cancel) = runtime
+            .admit(Bytes::from_static(b"x"), route)
+            .unwrap()
+            .into_parts();
+        let envelopes = dispatch(&mut runtime, request);
+        runtime.on_line("%begin 1 1 0").unwrap();
+        cancel.cancel();
+
+        let result = {
+            let mut visitor = RuntimeVisitor {
+                routes: &mut runtime.routes,
+                retirements: &mut runtime.retirements,
+                route_retirement: &mut runtime.route_retirement,
+                cancel_observed: &mut runtime.cancel_observed,
+            };
+            runtime.protocol.push_line("suppressed", &mut visitor)
+        };
+        assert!(result.unwrap().is_none());
+        assert!(lines.lock().unwrap().is_empty());
+        runtime.reconcile_observed_cancellations();
+        runtime.on_line("%end 1 1 0").unwrap();
+
+        assert_eq!(terminals.lock().unwrap()[0].kind, CompletionKind::Cancelled);
+        envelopes.lock().unwrap().clear();
+        assert_eq!(runtime.usage(), RuntimeUsage::default());
+    }
+
+    #[test]
+    fn requested_terminal_race_publishes_cancelled_once() {
+        let mut runtime = RequestRuntime::new(limits(1, 1));
+        let (route, _, terminals) = recording_route();
+        let (request, cancel) = runtime
+            .admit(Bytes::from_static(b"x"), route)
+            .unwrap()
+            .into_parts();
+        let envelopes = dispatch(&mut runtime, request);
+        runtime.on_line("%begin 1 1 0").unwrap();
+        cancel.cancel();
+
+        {
+            let mut visitor = RuntimeVisitor {
+                routes: &mut runtime.routes,
+                retirements: &mut runtime.retirements,
+                route_retirement: &mut runtime.route_retirement,
+                cancel_observed: &mut runtime.cancel_observed,
+            };
+            runtime
+                .protocol
+                .push_line("%end 1 1 0", &mut visitor)
+                .unwrap();
+        }
+        runtime.reconcile_retirements();
+        runtime.on_wake();
+
+        assert_eq!(terminals.lock().unwrap().len(), 1);
+        assert_eq!(terminals.lock().unwrap()[0].kind, CompletionKind::Cancelled);
+        envelopes.lock().unwrap().clear();
         assert_eq!(runtime.usage(), RuntimeUsage::default());
     }
 }

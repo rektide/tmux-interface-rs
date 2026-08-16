@@ -1,3 +1,4 @@
+mod cancellation;
 mod cell;
 mod command_store;
 mod identity;
@@ -5,6 +6,9 @@ mod registry;
 mod route;
 mod runtime;
 
+pub(crate) use cancellation::{
+    CancelHandle, DriverWaker, RequestControl, RequestLifecycle, SubmittedRequest,
+};
 #[allow(unused_imports)]
 pub(crate) use cell::{
     AsyncReceiver, CompletionReceipt, ConsumerClaim, ConsumerModeConflict, MailboxLimits,
