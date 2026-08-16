@@ -8,7 +8,7 @@ use super::ledger::{
 use crate::control_mode::request::RequestId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CompletionKind {
+pub(crate) enum CompletionKind {
     End,
     Error,
     Cancelled,
@@ -17,13 +17,13 @@ pub(super) enum CompletionKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct TerminalRecord {
-    pub(super) command_number: Option<u64>,
-    pub(super) kind: CompletionKind,
+pub(crate) struct TerminalRecord {
+    pub(crate) command_number: Option<u64>,
+    pub(crate) kind: CompletionKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CloseCause {
+pub(crate) enum CloseCause {
     Eof,
     Exit,
     WriterFailure,
@@ -31,12 +31,12 @@ pub(super) enum CloseCause {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ProtocolDiagnostic {
+pub(crate) enum ProtocolDiagnostic {
     CommandNumberDiscontinuity(NumberDiscontinuity),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ProtocolEffect<'line> {
+pub(crate) enum ProtocolEffect<'line> {
     Dispatch(RequestId),
     RouteBody {
         request: RequestId,
@@ -53,12 +53,12 @@ pub(super) enum ProtocolEffect<'line> {
     Close(CloseCause),
 }
 
-pub(super) trait EffectVisitor {
+pub(crate) trait EffectVisitor {
     fn visit(&mut self, effect: ProtocolEffect<'_>);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SubmitError {
+pub(crate) enum SubmitError {
     Closed,
     Ledger(AdmitError),
 }
@@ -70,27 +70,27 @@ pub(super) enum StartupError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CommitDispatchError {
+pub(crate) enum CommitDispatchError {
     Closed,
     Ledger(DispatchError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ProtocolError {
+pub(crate) enum ProtocolError {
     Closed,
     Framing(FramingError),
     Begin(BeginError),
 }
 
 #[derive(Debug)]
-pub(super) struct ProtocolCore {
+pub(crate) struct ProtocolCore {
     framing: FramingCore,
     ledger: RequestLedger,
     closed: bool,
 }
 
 impl ProtocolCore {
-    pub(super) fn new(limits: ProtocolLimits) -> Self {
+    pub(crate) fn new(limits: ProtocolLimits) -> Self {
         Self {
             framing: FramingCore::new(),
             ledger: RequestLedger::new(limits),
@@ -107,14 +107,14 @@ impl ProtocolCore {
             .map_err(StartupError::Ledger)
     }
 
-    pub(super) fn submit(&mut self, id: RequestId) -> Result<(), SubmitError> {
+    pub(crate) fn submit(&mut self, id: RequestId) -> Result<(), SubmitError> {
         if self.closed {
             return Err(SubmitError::Closed);
         }
         self.ledger.admit(id).map_err(SubmitError::Ledger)
     }
 
-    pub(super) fn commit_dispatch(
+    pub(crate) fn commit_dispatch(
         &mut self,
         id: RequestId,
         visitor: &mut impl EffectVisitor,
@@ -129,7 +129,7 @@ impl ProtocolCore {
         Ok(())
     }
 
-    pub(super) fn cancel(&mut self, id: RequestId, visitor: &mut impl EffectVisitor) {
+    pub(crate) fn cancel(&mut self, id: RequestId, visitor: &mut impl EffectVisitor) {
         if self.closed {
             return;
         }
@@ -153,7 +153,7 @@ impl ProtocolCore {
         }
     }
 
-    pub(super) fn push_line(
+    pub(crate) fn push_line(
         &mut self,
         line: &str,
         visitor: &mut impl EffectVisitor,
@@ -233,7 +233,7 @@ impl ProtocolCore {
         Ok(())
     }
 
-    pub(super) fn close(&mut self, cause: CloseCause, visitor: &mut impl EffectVisitor) {
+    pub(crate) fn close(&mut self, cause: CloseCause, visitor: &mut impl EffectVisitor) {
         if self.closed {
             return;
         }
@@ -256,7 +256,7 @@ impl ProtocolCore {
     }
 
     #[cfg(test)]
-    fn credit_usage(&self) -> CreditUsage {
+    pub(crate) fn credit_usage(&self) -> CreditUsage {
         self.ledger.credit_usage()
     }
 }

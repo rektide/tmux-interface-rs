@@ -4,10 +4,10 @@ use std::marker::PhantomData;
 use crate::control_mode::request::RequestId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ProtocolLimits {
-    pub(super) max_accepted: usize,
-    pub(super) max_wire: usize,
-    pub(super) max_body_bytes: usize,
+pub(crate) struct ProtocolLimits {
+    pub(crate) max_accepted: usize,
+    pub(crate) max_wire: usize,
+    pub(crate) max_body_bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,7 +96,7 @@ enum LocalState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AdmitError {
+pub(crate) enum AdmitError {
     AcceptedFull,
     DuplicateId,
 }
@@ -109,7 +109,7 @@ pub(super) enum BootstrapError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DispatchError {
+pub(crate) enum DispatchError {
     NoWaitingRequest,
     NotWaitingHead {
         expected: RequestId,
@@ -119,7 +119,7 @@ pub(super) enum DispatchError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BeginError {
+pub(crate) enum BeginError {
     NoDispatchedOwner,
     ActiveBlockExists,
 }
@@ -159,9 +159,9 @@ pub(super) enum CloseResult {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CreditUsage {
-    pub(super) accepted: usize,
-    pub(super) wire: usize,
+pub(crate) struct CreditUsage {
+    pub(crate) accepted: usize,
+    pub(crate) wire: usize,
 }
 
 #[derive(Debug)]

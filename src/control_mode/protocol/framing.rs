@@ -6,7 +6,7 @@ pub(super) struct FrameHeader {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TerminalKind {
+pub(crate) enum TerminalKind {
     End,
     Error,
 }
@@ -26,13 +26,13 @@ pub(super) enum FramingEvent<'line> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct NumberDiscontinuity {
-    pub(super) previous: u64,
-    pub(super) current: u64,
+pub(crate) struct NumberDiscontinuity {
+    pub(crate) previous: u64,
+    pub(crate) current: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FramingError {
+pub(crate) enum FramingError {
     MalformedFrame { token: &'static str },
     NestedBegin,
     UnexpectedTerminal { kind: TerminalKind },
