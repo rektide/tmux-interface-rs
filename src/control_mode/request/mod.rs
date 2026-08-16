@@ -19,6 +19,8 @@ pub(crate) use identity::RequestId;
 pub(crate) use registry::{RegistryError, RequestRegistry};
 #[allow(unused_imports)]
 pub(crate) use route::{CellRoute, CollectReply, CollectRoute, RequestRoute, RouteFeedback};
+#[cfg(test)]
+pub(crate) use runtime::RuntimeUsage;
 #[allow(unused_imports)]
 pub(crate) use runtime::{
     AdmitRequestError, BootstrapStartupError, DispatchCandidate, DispatchRequestError,

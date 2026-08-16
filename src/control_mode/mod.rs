@@ -33,6 +33,8 @@ pub mod parser;
 // This is the unintegrated sans-I/O protocol slice for the next transport.
 // Its private API is exercised directly by focused tests until that transport lands.
 #[allow(dead_code)]
+pub(crate) mod driver;
+#[allow(dead_code)]
 pub(crate) mod protocol;
 #[allow(dead_code)]
 pub(crate) mod request;

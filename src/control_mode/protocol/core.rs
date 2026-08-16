@@ -148,6 +148,10 @@ impl ProtocolCore {
             .flatten()
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
     pub(crate) fn cancel(&mut self, id: RequestId, visitor: &mut impl EffectVisitor) {
         if self.closed {
             return;

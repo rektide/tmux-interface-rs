@@ -260,6 +260,10 @@ impl RequestRuntime {
         self.driver_waker.replace(waker);
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.protocol.is_closed()
+    }
+
     pub(crate) fn on_wake(&mut self) {
         self.driver_waker.clear_pending();
         self.reconcile_cancellations();
@@ -340,7 +344,7 @@ impl RequestRuntime {
     }
 
     #[cfg(test)]
-    fn usage(&self) -> RuntimeUsage {
+    pub(crate) fn usage(&self) -> RuntimeUsage {
         let credit = self.protocol.credit_usage();
         RuntimeUsage {
             routes: self.routes.len(),
@@ -431,12 +435,12 @@ impl EffectVisitor for RuntimeVisitor<'_> {
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct RuntimeUsage {
-    routes: usize,
-    commands: usize,
-    command_bytes: usize,
-    accepted: usize,
-    wire: usize,
+pub(crate) struct RuntimeUsage {
+    pub(crate) routes: usize,
+    pub(crate) commands: usize,
+    pub(crate) command_bytes: usize,
+    pub(crate) accepted: usize,
+    pub(crate) wire: usize,
 }
 
 #[cfg(test)]
