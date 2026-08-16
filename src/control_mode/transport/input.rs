@@ -1,7 +1,7 @@
 use std::io::{self, Read};
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::task::Waker;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use thiserror::Error;
@@ -19,42 +19,67 @@ pub(crate) struct ReaderLimits {
 #[derive(Debug)]
 pub(crate) struct ChunkBudget {
     limit: usize,
-    used: AtomicUsize,
+    state: Mutex<BudgetState>,
+}
+
+#[derive(Debug, Default)]
+struct BudgetState {
+    used: usize,
+    waiting: bool,
+    wake_pending: bool,
+    waker: Option<Waker>,
 }
 
 impl ChunkBudget {
     pub(crate) fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             limit,
-            used: AtomicUsize::new(0),
+            state: Mutex::new(BudgetState::default()),
         })
     }
 
     pub(crate) fn try_acquire(self: &Arc<Self>, capacity: usize) -> Option<ChunkLease> {
-        let mut used = self.used.load(Ordering::Acquire);
-        loop {
-            let next = used.checked_add(capacity)?;
-            if next > self.limit {
-                return None;
+        let mut state = self.state.lock().unwrap();
+        let Some(next) = state.used.checked_add(capacity) else {
+            state.waiting = true;
+            return None;
+        };
+        if next > self.limit {
+            state.waiting = true;
+            return None;
+        }
+        state.used = next;
+        state.waiting = false;
+        state.wake_pending = false;
+        state.waker = None;
+        Some(ChunkLease {
+            budget: Arc::clone(self),
+            capacity,
+        })
+    }
+
+    /// Registers the latest task interested in retrying a failed acquisition.
+    pub(crate) fn register_waker(&self, waker: &Waker) {
+        let wake_now = {
+            let mut state = self.state.lock().unwrap();
+            if state.wake_pending {
+                state.wake_pending = false;
+                Some(waker.clone())
+            } else if state.waiting {
+                state.waker = Some(waker.clone());
+                None
+            } else {
+                None
             }
-            match self
-                .used
-                .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => {
-                    return Some(ChunkLease {
-                        budget: Arc::clone(self),
-                        capacity,
-                    });
-                }
-                Err(current) => used = current,
-            }
+        };
+        if let Some(waker) = wake_now {
+            waker.wake();
         }
     }
 
     #[cfg(test)]
     fn used(&self) -> usize {
-        self.used.load(Ordering::Acquire)
+        self.state.lock().unwrap().used
     }
 }
 
@@ -66,12 +91,28 @@ pub(crate) struct ChunkLease {
 
 impl Drop for ChunkLease {
     fn drop(&mut self) {
-        self.budget
-            .used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_sub(self.capacity)
-            })
-            .expect("chunk lease cannot release more than the acquired capacity");
+        let waker = {
+            let mut state = self.budget.state.lock().unwrap();
+            state.used = state
+                .used
+                .checked_sub(self.capacity)
+                .expect("chunk lease cannot release more than the acquired capacity");
+            if state.waiting {
+                state.waiting = false;
+                match state.waker.take() {
+                    Some(waker) => Some(waker),
+                    None => {
+                        state.wake_pending = true;
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 }
 
@@ -119,7 +160,7 @@ impl TrackedLine {
 
 #[derive(Debug)]
 pub(crate) struct DecodeOutcome {
-    pub(crate) lines: Vec<TrackedLine>,
+    pub(crate) emitted: usize,
     pub(crate) status: DecodeStatus,
 }
 
@@ -133,7 +174,7 @@ pub(crate) enum DecodeStatus {
 impl DecodeOutcome {
     fn idle(eof: bool) -> Self {
         Self {
-            lines: Vec::new(),
+            emitted: 0,
             status: if eof {
                 DecodeStatus::Eof
             } else {
@@ -157,6 +198,8 @@ pub(crate) enum InputError {
     InvalidUtf8 { valid_up_to: usize },
     #[error("tracked line slice is out of bounds or not on UTF-8 boundaries")]
     InvalidSlice,
+    #[error("cannot push nonempty input after EOF")]
+    InputAfterEof,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -166,6 +209,7 @@ pub(crate) struct LineDecoder {
     limits: ReaderLimits,
     budget: Arc<ChunkBudget>,
     buffer: BytesMut,
+    spare: BytesMut,
     read_scratch: Vec<u8>,
     eof: bool,
 }
@@ -205,6 +249,7 @@ impl LineDecoder {
             limits,
             budget: ChunkBudget::new(limits.max_retained_bytes),
             buffer: BytesMut::with_capacity(limits.initial_capacity),
+            spare: BytesMut::with_capacity(limits.initial_capacity),
             read_scratch: Vec::with_capacity(limits.read_chunk_capacity),
             eof: false,
         })
@@ -214,9 +259,16 @@ impl LineDecoder {
         Arc::clone(&self.budget)
     }
 
-    pub(crate) fn push(&mut self, fragment: &[u8]) -> Result<DecodeOutcome, InputError> {
+    pub(crate) fn push(
+        &mut self,
+        fragment: &[u8],
+        output: &mut Vec<TrackedLine>,
+    ) -> Result<DecodeOutcome, InputError> {
+        if self.eof && !fragment.is_empty() {
+            return Err(InputError::InputAfterEof);
+        }
         if self.eof {
-            return Ok(DecodeOutcome::idle(true));
+            return self.emit_into(output);
         }
         self.check_fragment(fragment)?;
         let buffered =
@@ -233,27 +285,38 @@ impl LineDecoder {
         }
         self.ensure_capacity(buffered);
         self.buffer.extend_from_slice(fragment);
-        self.emit_ready()
+        self.emit_into(output)
     }
 
-    pub(crate) fn finish(&mut self) -> Result<DecodeOutcome, InputError> {
+    pub(crate) fn finish(
+        &mut self,
+        output: &mut Vec<TrackedLine>,
+    ) -> Result<DecodeOutcome, InputError> {
         self.eof = true;
-        self.emit_ready()
+        self.emit_into(output)
     }
 
     pub(crate) fn read_once<R: Read>(
         &mut self,
         reader: &mut R,
+        output: &mut Vec<TrackedLine>,
     ) -> Result<DecodeOutcome, InputError> {
-        let pending = self.emit_ready()?;
-        if pending.status != DecodeStatus::Progress || !pending.lines.is_empty() {
+        let pending = self.emit_into(output)?;
+        if pending.status != DecodeStatus::Progress || pending.emitted != 0 {
             return Ok(pending);
         }
 
-        self.read_scratch.resize(self.limits.read_chunk_capacity, 0);
+        let remaining = self.limits.max_buffered_bytes - self.buffer.len();
+        if remaining == 0 {
+            return Err(InputError::LineTooLarge {
+                limit: self.limits.max_line_bytes,
+            });
+        }
+        let offered = self.limits.read_chunk_capacity.min(remaining);
+        self.read_scratch.resize(offered, 0);
         let read = reader.read(&mut self.read_scratch)?;
         if read == 0 {
-            return self.finish();
+            return self.finish(output);
         }
         self.check_fragment(&self.read_scratch[..read])?;
         let buffered = self
@@ -270,7 +333,7 @@ impl LineDecoder {
         }
         self.ensure_capacity(buffered);
         self.buffer.put_slice(&self.read_scratch[..read]);
-        self.emit_ready()
+        self.emit_into(output)
     }
 
     fn check_fragment(&self, fragment: &[u8]) -> Result<(), InputError> {
@@ -305,7 +368,7 @@ impl LineDecoder {
         self.buffer = replacement;
     }
 
-    fn emit_ready(&mut self) -> Result<DecodeOutcome, InputError> {
+    fn emit_into(&mut self, output: &mut Vec<TrackedLine>) -> Result<DecodeOutcome, InputError> {
         let complete_end = match self.buffer.iter().rposition(|byte| *byte == b'\n') {
             Some(newline) => newline + 1,
             None if self.eof && !self.buffer.is_empty() => self.buffer.len(),
@@ -321,23 +384,32 @@ impl LineDecoder {
         let capacity = self.buffer.capacity();
         let Some(lease) = self.budget.try_acquire(capacity) else {
             return Ok(DecodeOutcome {
-                lines: Vec::new(),
+                emitted: 0,
                 status: DecodeStatus::Backpressured,
             });
         };
 
         let tail = &self.buffer[complete_end..];
         let next_capacity = self.limits.initial_capacity.max(tail.len());
-        let mut next = BytesMut::with_capacity(next_capacity);
+        let mut next = std::mem::take(&mut self.spare);
+        if next.capacity() < next_capacity {
+            next.reserve(next_capacity - next.len());
+        }
+        next.clear();
         next.extend_from_slice(tail);
         let mut completed = std::mem::replace(&mut self.buffer, next);
+        // The completed backing allocation is retained by the output lines, so
+        // the decoder cannot recycle it yet. A future released-chunk pool can
+        // refill this allocation-free spare seam; until then later rotations
+        // may allocate while earlier chunks remain retained.
+        self.spare = BytesMut::new();
         completed.truncate(complete_end);
         let chunk = Arc::new(TrackedChunk {
             bytes: completed.freeze(),
             _lease: lease,
         });
 
-        let mut lines = Vec::new();
+        let output_start = output.len();
         let mut start = 0;
         for (index, byte) in chunk.bytes.iter().enumerate() {
             if *byte != b'\n' {
@@ -348,21 +420,21 @@ impl LineDecoder {
             } else {
                 index
             };
-            lines.push(TrackedLine {
+            output.push(TrackedLine {
                 chunk: Arc::clone(&chunk),
                 range: start..end,
             });
             start = index + 1;
         }
         if start < chunk.bytes.len() {
-            lines.push(TrackedLine {
+            output.push(TrackedLine {
                 chunk,
                 range: start..complete_end,
             });
         }
 
         Ok(DecodeOutcome {
-            lines,
+            emitted: output.len() - output_start,
             status: if self.eof && self.buffer.is_empty() {
                 DecodeStatus::Eof
             } else {
@@ -375,6 +447,8 @@ impl LineDecoder {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
 
     use super::*;
 
@@ -388,37 +462,43 @@ mod tests {
         }
     }
 
-    fn text(outcome: &DecodeOutcome) -> Vec<&str> {
-        outcome.lines.iter().map(TrackedLine::as_str).collect()
+    fn text(lines: &[TrackedLine]) -> Vec<&str> {
+        lines.iter().map(TrackedLine::as_str).collect()
     }
 
     #[test]
     fn fragmented_and_multi_line_input_preserves_tail() {
         let mut decoder = LineDecoder::new(limits()).unwrap();
-        assert!(decoder.push(b"al").unwrap().lines.is_empty());
-        let first = decoder.push(b"pha\nbeta\ngam").unwrap();
-        assert_eq!(text(&first), ["alpha", "beta"]);
-        let second = decoder.push(b"ma\n").unwrap();
-        assert_eq!(text(&second), ["gamma"]);
+        let mut lines = Vec::new();
+        assert_eq!(decoder.push(b"al", &mut lines).unwrap().emitted, 0);
+        let first = decoder.push(b"pha\nbeta\ngam", &mut lines).unwrap();
+        assert_eq!(first.emitted, 2);
+        assert_eq!(text(&lines), ["alpha", "beta"]);
+        lines.clear();
+        let second = decoder.push(b"ma\n", &mut lines).unwrap();
+        assert_eq!(second.emitted, 1);
+        assert_eq!(text(&lines), ["gamma"]);
     }
 
     #[test]
     fn empty_lines_and_crlf_are_stripped() {
         let mut decoder = LineDecoder::new(limits()).unwrap();
-        let outcome = decoder.push(b"\n\r\nvalue\r\n").unwrap();
-        assert_eq!(text(&outcome), ["", "", "value"]);
+        let mut lines = Vec::new();
+        decoder.push(b"\n\r\nvalue\r\n", &mut lines).unwrap();
+        assert_eq!(text(&lines), ["", "", "value"]);
     }
 
     #[test]
     fn final_unterminated_eof_line_is_emitted() {
         let mut decoder = LineDecoder::new(limits()).unwrap();
-        assert!(decoder.push(b"tail").unwrap().lines.is_empty());
-        let outcome = decoder.finish().unwrap();
-        assert_eq!(text(&outcome), ["tail"]);
+        let mut lines = Vec::new();
+        assert_eq!(decoder.push(b"tail", &mut lines).unwrap().emitted, 0);
+        let outcome = decoder.finish(&mut lines).unwrap();
+        assert_eq!(text(&lines), ["tail"]);
         assert_eq!(outcome.status, DecodeStatus::Eof);
 
         let mut empty = LineDecoder::new(limits()).unwrap();
-        assert!(empty.finish().unwrap().lines.is_empty());
+        assert_eq!(empty.finish(&mut Vec::new()).unwrap().emitted, 0);
     }
 
     #[test]
@@ -426,12 +506,13 @@ mod tests {
         let mut configured = limits();
         configured.max_line_bytes = 4;
         let mut decoder = LineDecoder::new(configured).unwrap();
-        decoder.push(b"1234").unwrap();
+        let mut lines = Vec::new();
+        decoder.push(b"1234", &mut lines).unwrap();
         let length = decoder.buffer.len();
         let capacity = decoder.buffer.capacity();
 
         assert!(matches!(
-            decoder.push(b"5"),
+            decoder.push(b"5", &mut lines),
             Err(InputError::LineTooLarge { limit: 4 })
         ));
         assert_eq!(decoder.buffer.len(), length);
@@ -441,25 +522,28 @@ mod tests {
     #[test]
     fn invalid_utf8_is_typed() {
         let mut decoder = LineDecoder::new(limits()).unwrap();
+        let mut lines = Vec::new();
         assert!(matches!(
-            decoder.push(&[0xff, b'\n']),
+            decoder.push(&[0xff, b'\n'], &mut lines),
             Err(InputError::InvalidUtf8 { valid_up_to: 0 })
         ));
+        assert!(lines.is_empty());
     }
 
     #[test]
     fn one_chunk_is_charged_once_for_all_lines_and_slices() {
         let mut decoder = LineDecoder::new(limits()).unwrap();
         let budget = decoder.budget();
-        let outcome = decoder.push(b"alpha\nbeta\n").unwrap();
-        let capacity = outcome.lines[0].allocation_capacity();
+        let mut lines = Vec::new();
+        decoder.push(b"alpha\nbeta\n", &mut lines).unwrap();
+        let capacity = lines[0].allocation_capacity();
         assert_eq!(budget.used(), capacity);
-        assert_eq!(outcome.lines[1].allocation_capacity(), capacity);
+        assert_eq!(lines[1].allocation_capacity(), capacity);
 
-        let slice = outcome.lines[0].slice(1..4).unwrap();
+        let slice = lines[0].slice(1..4).unwrap();
         assert_eq!(slice.as_str(), "lph");
         assert_eq!(budget.used(), capacity);
-        drop(outcome);
+        drop(lines);
         assert_eq!(budget.used(), capacity);
         drop(slice);
         assert_eq!(budget.used(), 0);
@@ -469,7 +553,8 @@ mod tests {
     fn last_line_drop_releases_chunk_lease() {
         let mut decoder = LineDecoder::new(limits()).unwrap();
         let budget = decoder.budget();
-        let mut lines = decoder.push(b"a\nb\n").unwrap().lines;
+        let mut lines = Vec::new();
+        decoder.push(b"a\nb\n", &mut lines).unwrap();
         let capacity = lines[0].allocation_capacity();
         let last = lines.pop().unwrap();
         drop(lines);
@@ -484,17 +569,19 @@ mod tests {
         configured.max_retained_bytes = configured.initial_capacity;
         configured.max_buffered_bytes = configured.initial_capacity;
         let mut decoder = LineDecoder::new(configured).unwrap();
-        let first = decoder.push(b"first\n").unwrap();
+        let mut first = Vec::new();
+        decoder.push(b"first\n", &mut first).unwrap();
         assert_eq!(text(&first), ["first"]);
 
-        let blocked = decoder.push(b"second\n").unwrap();
+        let mut second = Vec::new();
+        let blocked = decoder.push(b"second\n", &mut second).unwrap();
         assert_eq!(blocked.status, DecodeStatus::Backpressured);
-        assert!(blocked.lines.is_empty());
+        assert!(second.is_empty());
         drop(first);
 
-        let retried = decoder.push(b"").unwrap();
+        let retried = decoder.push(b"", &mut second).unwrap();
         assert_eq!(retried.status, DecodeStatus::Progress);
-        assert_eq!(text(&retried), ["second"]);
+        assert_eq!(text(&second), ["second"]);
     }
 
     struct PartialReader {
@@ -517,13 +604,140 @@ mod tests {
             max_read: 2,
         };
         let mut found = Vec::new();
+        let mut lines = Vec::new();
         loop {
-            let outcome = decoder.read_once(&mut reader).unwrap();
-            found.extend(outcome.lines.iter().map(|line| line.as_str().to_owned()));
+            lines.clear();
+            let outcome = decoder.read_once(&mut reader, &mut lines).unwrap();
+            found.extend(lines.iter().map(|line| line.as_str().to_owned()));
             if outcome.status == DecodeStatus::Eof {
                 break;
             }
         }
         assert_eq!(found, ["one", "two"]);
+    }
+
+    #[test]
+    fn read_never_consumes_past_buffer_capacity() {
+        let mut configured = limits();
+        configured.initial_capacity = 4;
+        configured.read_chunk_capacity = 64;
+        configured.max_line_bytes = 3;
+        configured.max_buffered_bytes = 4;
+        let mut decoder = LineDecoder::new(configured).unwrap();
+        let mut reader = Cursor::new(b"a\nb\nc\n".to_vec());
+        let mut lines = Vec::new();
+        let mut found = Vec::new();
+
+        loop {
+            lines.clear();
+            let outcome = decoder.read_once(&mut reader, &mut lines).unwrap();
+            found.extend(lines.iter().map(|line| line.as_str().to_owned()));
+            if outcome.status == DecodeStatus::Eof {
+                break;
+            }
+        }
+
+        assert_eq!(found, ["a", "b", "c"]);
+        assert_eq!(reader.position(), 6);
+    }
+
+    #[test]
+    fn eof_backpressure_retries_final_unterminated_line() {
+        let mut configured = limits();
+        configured.max_retained_bytes = configured.initial_capacity;
+        configured.max_buffered_bytes = configured.initial_capacity;
+        let mut decoder = LineDecoder::new(configured).unwrap();
+        let mut retained = Vec::new();
+        decoder.push(b"first\n", &mut retained).unwrap();
+
+        let mut tail = Vec::new();
+        decoder.push(b"tail", &mut tail).unwrap();
+        assert_eq!(
+            decoder.finish(&mut tail).unwrap().status,
+            DecodeStatus::Backpressured
+        );
+        assert!(tail.is_empty());
+        assert!(matches!(
+            decoder.push(b"discarded", &mut tail),
+            Err(InputError::InputAfterEof)
+        ));
+
+        drop(retained);
+        let retried = decoder.finish(&mut tail).unwrap();
+        assert_eq!(retried.status, DecodeStatus::Eof);
+        assert_eq!(text(&tail), ["tail"]);
+        tail.clear();
+        assert_eq!(
+            decoder.push(b"", &mut tail).unwrap().status,
+            DecodeStatus::Eof
+        );
+        assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn read_once_retries_eof_backpressure_without_reading_again() {
+        let mut configured = limits();
+        configured.max_retained_bytes = configured.initial_capacity;
+        configured.max_buffered_bytes = configured.initial_capacity;
+        let mut decoder = LineDecoder::new(configured).unwrap();
+        let mut retained = Vec::new();
+        decoder.push(b"first\n", &mut retained).unwrap();
+        let mut reader = Cursor::new(b"tail".to_vec());
+        let mut tail = Vec::new();
+
+        assert_eq!(
+            decoder.read_once(&mut reader, &mut tail).unwrap().status,
+            DecodeStatus::Progress
+        );
+        assert_eq!(
+            decoder.read_once(&mut reader, &mut tail).unwrap().status,
+            DecodeStatus::Backpressured
+        );
+        drop(retained);
+        let retried = decoder.read_once(&mut reader, &mut tail).unwrap();
+
+        assert_eq!(retried.status, DecodeStatus::Eof);
+        assert_eq!(text(&tail), ["tail"]);
+        assert_eq!(reader.position(), 4);
+    }
+
+    #[derive(Debug, Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn lease_release_wakes_latest_registered_waiter() {
+        let budget = ChunkBudget::new(4);
+        let lease = budget.try_acquire(4).unwrap();
+        assert!(budget.try_acquire(1).is_none());
+        let first = Arc::new(WakeCount::default());
+        let latest = Arc::new(WakeCount::default());
+        budget.register_waker(&Waker::from(Arc::clone(&first)));
+        budget.register_waker(&Waker::from(Arc::clone(&latest)));
+
+        drop(lease);
+
+        assert_eq!(first.0.load(Ordering::SeqCst), 0);
+        assert_eq!(latest.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn lease_release_before_registration_is_sticky() {
+        let budget = ChunkBudget::new(4);
+        let lease = budget.try_acquire(4).unwrap();
+        assert!(budget.try_acquire(1).is_none());
+        drop(lease);
+        let count = Arc::new(WakeCount::default());
+        let waker = Waker::from(Arc::clone(&count));
+
+        budget.register_waker(&waker);
+        budget.register_waker(&waker);
+
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
     }
 }
