@@ -449,6 +449,32 @@ mod tests {
         assert_eq!(runtime.usage(), RuntimeUsage::default());
     }
 
+    #[test]
+    fn collect_reply_and_receipt_survive_route_removal() {
+        let mut runtime = RequestRuntime::new(limits(1, 1));
+        let (route, reply) = CollectRoute::new(LinesCommand(Vec::new()));
+        let receipt = reply.completion();
+        let request = runtime
+            .admit(Bytes::from_static(b"cmd"), Box::new(route))
+            .unwrap();
+        let envelopes = dispatch(&mut runtime, request);
+
+        for line in ["%begin 1 10 0", "alpha", "%end 1 10 0"] {
+            runtime.on_line(line).unwrap();
+        }
+
+        assert_eq!(runtime.usage().routes, 0);
+        assert_eq!(reply.take().unwrap().unwrap(), vec!["alpha"]);
+        assert_eq!(
+            receipt.terminal(),
+            Some(TerminalRecord {
+                command_number: Some(10),
+                kind: CompletionKind::End,
+            })
+        );
+        envelopes.lock().unwrap().clear();
+    }
+
     struct LinesCommand(Vec<String>);
     impl Command for LinesCommand {
         type Reply = Vec<String>;

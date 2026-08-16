@@ -1,46 +1,62 @@
-use std::sync::{Arc, Mutex};
-
 use crate::control_mode::command::Command;
 use crate::control_mode::protocol::{CompletionKind, TerminalRecord};
+use crate::control_mode::request::{
+    CompletionReceipt, MailboxLimits, PushError, RequestProducer, SyncReceiver,
+};
 use crate::Error;
 
 use super::{RequestRoute, RouteFeedback};
 
 pub(crate) struct CollectReply<T> {
-    state: Arc<Mutex<Option<Result<T, Error>>>>,
-}
-
-impl<T> Clone for CollectReply<T> {
-    fn clone(&self) -> Self {
-        Self {
-            state: Arc::clone(&self.state),
-        }
-    }
+    receiver: SyncReceiver<Result<T, Error>>,
+    completion: CompletionReceipt,
 }
 
 impl<T> CollectReply<T> {
     pub(crate) fn take(&self) -> Option<Result<T, Error>> {
-        self.state
-            .lock()
-            .expect("collect reply lock poisoned")
-            .take()
+        match self.receiver.try_recv() {
+            Some(Ok(result)) => Some(result),
+            Some(Err(_)) | None => None,
+        }
+    }
+
+    pub(crate) fn recv(&self) -> Result<T, Error> {
+        match self.receiver.recv() {
+            Ok(result) => result,
+            Err(terminal) => Err(error_for_terminal(terminal)),
+        }
+    }
+
+    pub(crate) fn completion(&self) -> CompletionReceipt {
+        self.completion.clone()
     }
 }
 
 pub(crate) struct CollectRoute<C: Command> {
     command: Option<C>,
-    reply: CollectReply<C::Reply>,
+    producer: RequestProducer<Result<C::Reply, Error>>,
 }
 
-impl<C: Command> CollectRoute<C> {
+impl<C> CollectRoute<C>
+where
+    C: Command,
+    C::Reply: Send + 'static,
+{
     pub(crate) fn new(command: C) -> (Self, CollectReply<C::Reply>) {
+        let (producer, claim, completion) = RequestProducer::new(MailboxLimits {
+            max_items: 1,
+            max_bytes: 0,
+        });
         let reply = CollectReply {
-            state: Arc::new(Mutex::new(None)),
+            receiver: claim
+                .into_sync()
+                .expect("new collect reply has one consumer claim"),
+            completion,
         };
         (
             Self {
                 command: Some(command),
-                reply: reply.clone(),
+                producer,
             },
             reply,
         )
@@ -65,33 +81,40 @@ where
         };
         let result = match terminal.kind {
             CompletionKind::End => command.finish(),
-            CompletionKind::Error => Err(Error::Tmux(match terminal.command_number {
-                Some(number) => format!("%error for command {number}"),
-                None => "%error".to_string(),
-            })),
-            CompletionKind::Cancelled => Err(Error::Tmux("request cancelled".to_string())),
-            CompletionKind::ResponseTooLarge => Err(Error::Tmux(
-                "response exceeded configured limit".to_string(),
-            )),
-            CompletionKind::ConsumerTooSlow => {
-                Err(Error::Tmux("response consumer was too slow".to_string()))
-            }
-            CompletionKind::MalformedBody => {
-                Err(Error::Tmux("response body was malformed".to_string()))
-            }
-            CompletionKind::Closed(cause) => Err(Error::Tmux(format!("session closed: {cause:?}"))),
+            _ => Err(error_for_terminal(terminal)),
         };
-        *self
-            .reply
-            .state
-            .lock()
-            .expect("collect reply lock poisoned") = Some(result);
+        match self.producer.push(result, 0) {
+            Ok(()) => {}
+            Err(PushError::ItemLimit(_) | PushError::ByteLimit(_) | PushError::Terminal(_)) => {
+                panic!("fresh collect cell must accept its only result")
+            }
+        }
+        self.producer
+            .complete(terminal)
+            .expect("collect route terminal is first-wins guarded");
     }
+}
+
+fn error_for_terminal(terminal: TerminalRecord) -> Error {
+    let message = match terminal.kind {
+        CompletionKind::End => "request completed without a collected reply".to_string(),
+        CompletionKind::Error => match terminal.command_number {
+            Some(number) => format!("%error for command {number}"),
+            None => "%error".to_string(),
+        },
+        CompletionKind::Cancelled => "request cancelled".to_string(),
+        CompletionKind::ResponseTooLarge => "response exceeded configured limit".to_string(),
+        CompletionKind::ConsumerTooSlow => "response consumer was too slow".to_string(),
+        CompletionKind::MalformedBody => "response body was malformed".to_string(),
+        CompletionKind::Closed(cause) => format!("session closed: {cause:?}"),
+    };
+    Error::Tmux(message)
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     use super::*;
     use crate::control_mode::protocol::CloseCause;
@@ -138,7 +161,9 @@ mod tests {
 
         route.on_terminal(terminal);
         route.on_terminal(terminal);
+        assert_eq!(reply.completion().terminal(), Some(terminal));
         assert_eq!(reply.take().unwrap().unwrap(), vec!["one", "two"]);
+        assert!(reply.take().is_none());
         assert_eq!(finishes.load(Ordering::SeqCst), 1);
     }
 
@@ -163,5 +188,16 @@ mod tests {
             assert!(matches!(reply.take(), Some(Err(Error::Tmux(_)))));
             assert_eq!(finishes.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[test]
+    fn blocking_recv_delivers_result() {
+        let finishes = Arc::new(AtomicUsize::new(0));
+        let (mut route, reply) = CollectRoute::new(command(&finishes));
+        route.on_terminal(TerminalRecord {
+            command_number: Some(1),
+            kind: CompletionKind::End,
+        });
+        assert_eq!(reply.recv().unwrap(), Vec::<String>::new());
     }
 }
