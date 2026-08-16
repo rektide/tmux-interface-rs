@@ -217,7 +217,7 @@ impl RequestLedger {
             return BodyResult::Discard(reason);
         }
         let new_size = request.body_bytes.checked_add(bytes);
-        if new_size.map_or(true, |size| size > max_body_bytes) {
+        if !matches!(new_size, Some(size) if size <= max_body_bytes) {
             request.delivery = DeliveryState::Discard(DiscardReason::ResponseTooLarge);
             Self::release_accepted(request, &mut self.accepted_used);
             return BodyResult::Overflowed;

@@ -1,7 +1,9 @@
 use super::framing::{FramingCore, FramingError, FramingEvent, NumberDiscontinuity, TerminalKind};
+#[cfg(test)]
+use super::ledger::CreditUsage;
 use super::ledger::{
-    AdmitError, BeginError, BodyResult, BootstrapError, CancelResult, CreditUsage, DeliveryState,
-    DiscardReason, DispatchError, ProtocolLimits, RequestId, RequestLedger,
+    AdmitError, BeginError, BodyResult, BootstrapError, CancelResult, DeliveryState, DiscardReason,
+    DispatchError, ProtocolLimits, RequestId, RequestLedger,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,9 +151,9 @@ impl ProtocolCore {
         }
     }
 
-    pub(super) fn push_line<'line>(
+    pub(super) fn push_line(
         &mut self,
-        line: &'line str,
+        line: &str,
         visitor: &mut impl EffectVisitor,
     ) -> Result<(), ProtocolError> {
         if self.closed {
