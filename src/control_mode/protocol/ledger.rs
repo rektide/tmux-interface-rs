@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::marker::PhantomData;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct RequestId(u64);
@@ -28,24 +29,77 @@ pub(super) enum DeliveryState {
     Discard(DiscardReason),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
+struct PermitPool<Tag> {
+    limit: usize,
+    used: usize,
+    tag: PhantomData<fn() -> Tag>,
+}
+
+impl<Tag> PermitPool<Tag> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: 0,
+            tag: PhantomData,
+        }
+    }
+
+    fn acquire(&mut self) -> Option<Permit<Tag>> {
+        if self.used == self.limit {
+            return None;
+        }
+        self.used += 1;
+        Some(Permit { tag: PhantomData })
+    }
+
+    fn release(&mut self, _permit: Permit<Tag>) {
+        self.used -= 1;
+    }
+
+    fn used(&self) -> usize {
+        self.used
+    }
+}
+
+#[derive(Debug)]
+struct Permit<Tag> {
+    tag: PhantomData<fn() -> Tag>,
+}
+
+#[derive(Debug)]
+enum Accepted {}
+
+#[derive(Debug)]
+enum Wire {}
+
+#[derive(Debug)]
 enum WireCredit {
-    Budgeted,
+    Budgeted(Permit<Wire>),
     Bootstrap,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct WaitingRequest {
     id: RequestId,
+    accepted: Permit<Accepted>,
+}
+
+#[derive(Debug)]
+struct WireRequest {
+    id: RequestId,
+    accepted: Option<Permit<Accepted>>,
+    wire: WireCredit,
+    local: LocalState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct WireRequest {
-    id: RequestId,
-    accepted: bool,
-    wire: WireCredit,
-    delivery: DeliveryState,
-    body_bytes: usize,
+enum LocalState {
+    Live {
+        delivery: DeliveryState,
+        body_bytes: usize,
+    },
+    Retired,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,19 +136,33 @@ pub(super) enum CancelResult {
     NotFound,
     WaitingRemoved,
     WireRetained,
+    AlreadyCancelled,
+    AlreadyRetired,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BodyResult {
     Deliver,
     Discard(DiscardReason),
-    Overflowed,
+    Overflowed(RequestId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CompletedRequest {
     pub(super) id: RequestId,
     pub(super) delivery: DeliveryState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TerminalResult {
+    Complete(CompletedRequest),
+    Drained,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CloseResult {
+    Complete(CompletedRequest),
+    Drained,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,8 +177,8 @@ pub(super) struct RequestLedger {
     waiting: VecDeque<WaitingRequest>,
     dispatched: VecDeque<WireRequest>,
     active: Option<WireRequest>,
-    accepted_used: usize,
-    wire_used: usize,
+    accepted: PermitPool<Accepted>,
+    wire: PermitPool<Wire>,
     bootstrap_installed: bool,
 }
 
@@ -121,8 +189,8 @@ impl RequestLedger {
             waiting: VecDeque::new(),
             dispatched: VecDeque::new(),
             active: None,
-            accepted_used: 0,
-            wire_used: 0,
+            accepted: PermitPool::new(limits.max_accepted),
+            wire: PermitPool::new(limits.max_wire),
             bootstrap_installed: false,
         }
     }
@@ -131,11 +199,8 @@ impl RequestLedger {
         if self.contains(id) {
             return Err(AdmitError::DuplicateId);
         }
-        if self.accepted_used == self.limits.max_accepted {
-            return Err(AdmitError::AcceptedFull);
-        }
-        self.waiting.push_back(WaitingRequest { id });
-        self.accepted_used += 1;
+        let accepted = self.accepted.acquire().ok_or(AdmitError::AcceptedFull)?;
+        self.waiting.push_back(WaitingRequest { id, accepted });
         Ok(())
     }
 
@@ -151,10 +216,12 @@ impl RequestLedger {
         }
         self.dispatched.push_back(WireRequest {
             id,
-            accepted: false,
+            accepted: None,
             wire: WireCredit::Bootstrap,
-            delivery: DeliveryState::Deliver,
-            body_bytes: 0,
+            local: LocalState::Live {
+                delivery: DeliveryState::Deliver,
+                body_bytes: 0,
+            },
         });
         self.bootstrap_installed = true;
         Ok(())
@@ -171,9 +238,7 @@ impl RequestLedger {
                 actual: id,
             });
         }
-        if self.wire_used == self.limits.max_wire {
-            return Err(DispatchError::WireFull);
-        }
+        let wire = self.wire.acquire().ok_or(DispatchError::WireFull)?;
 
         let waiting = self
             .waiting
@@ -181,12 +246,13 @@ impl RequestLedger {
             .expect("waiting head was inspected");
         self.dispatched.push_back(WireRequest {
             id: waiting.id,
-            accepted: true,
-            wire: WireCredit::Budgeted,
-            delivery: DeliveryState::Deliver,
-            body_bytes: 0,
+            accepted: Some(waiting.accepted),
+            wire: WireCredit::Budgeted(wire),
+            local: LocalState::Live {
+                delivery: DeliveryState::Deliver,
+                body_bytes: 0,
+            },
         });
-        self.wire_used += 1;
         Ok(())
     }
 
@@ -204,7 +270,7 @@ impl RequestLedger {
     }
 
     pub(super) fn active_id(&self) -> Option<RequestId> {
-        self.active.map(|request| request.id)
+        self.active.as_ref().map(|request| request.id)
     }
 
     pub(super) fn body(&mut self, bytes: usize) -> BodyResult {
@@ -213,83 +279,91 @@ impl RequestLedger {
             .active
             .as_mut()
             .expect("framing requires an active owner");
-        if let DeliveryState::Discard(reason) = request.delivery {
+        let LocalState::Live {
+            delivery,
+            body_bytes,
+        } = &mut request.local
+        else {
+            return BodyResult::Discard(DiscardReason::ResponseTooLarge);
+        };
+        if let DeliveryState::Discard(reason) = *delivery {
             return BodyResult::Discard(reason);
         }
-        let new_size = request.body_bytes.checked_add(bytes);
+        let new_size = body_bytes.checked_add(bytes);
         if !matches!(new_size, Some(size) if size <= max_body_bytes) {
-            request.delivery = DeliveryState::Discard(DiscardReason::ResponseTooLarge);
-            Self::release_accepted(request, &mut self.accepted_used);
-            return BodyResult::Overflowed;
+            request.local = LocalState::Retired;
+            Self::release_accepted(request, &mut self.accepted);
+            return BodyResult::Overflowed(request.id);
         }
-        request.body_bytes = new_size.expect("checked above");
+        *body_bytes = new_size.expect("checked above");
         BodyResult::Deliver
     }
 
-    pub(super) fn terminal(&mut self) -> CompletedRequest {
+    pub(super) fn terminal(&mut self) -> TerminalResult {
         let mut request = self
             .active
             .take()
             .expect("framing requires an active owner");
-        Self::release_accepted(&mut request, &mut self.accepted_used);
-        if request.wire == WireCredit::Budgeted {
-            self.wire_used -= 1;
-        }
-        CompletedRequest {
-            id: request.id,
-            delivery: request.delivery,
+        Self::release_accepted(&mut request, &mut self.accepted);
+        Self::release_wire(request.wire, &mut self.wire);
+        match request.local {
+            LocalState::Live { delivery, .. } => TerminalResult::Complete(CompletedRequest {
+                id: request.id,
+                delivery,
+            }),
+            LocalState::Retired => TerminalResult::Drained,
         }
     }
 
     pub(super) fn cancel(&mut self, id: RequestId) -> CancelResult {
         if let Some(index) = self.waiting.iter().position(|request| request.id == id) {
-            self.waiting.remove(index);
-            self.accepted_used -= 1;
+            let waiting = self
+                .waiting
+                .remove(index)
+                .expect("waiting index was inspected");
+            self.accepted.release(waiting.accepted);
             return CancelResult::WaitingRemoved;
         }
         if let Some(index) = self.dispatched.iter().position(|request| request.id == id) {
             let request = &mut self.dispatched[index];
-            request.delivery = DeliveryState::Discard(DiscardReason::Cancelled);
-            Self::release_accepted(request, &mut self.accepted_used);
-            return CancelResult::WireRetained;
+            return Self::cancel_wire(request, &mut self.accepted);
         }
         if self.active_id() == Some(id) {
             let request = self.active.as_mut().expect("active ID was inspected");
-            request.delivery = DeliveryState::Discard(DiscardReason::Cancelled);
-            Self::release_accepted(request, &mut self.accepted_used);
-            return CancelResult::WireRetained;
+            return Self::cancel_wire(request, &mut self.accepted);
         }
         CancelResult::NotFound
     }
 
-    pub(super) fn pop_for_close(&mut self) -> Option<CompletedRequest> {
+    pub(super) fn pop_for_close(&mut self) -> Option<CloseResult> {
         let mut request = if let Some(active) = self.active.take() {
             active
         } else if let Some(dispatched) = self.dispatched.pop_front() {
             dispatched
         } else {
             let waiting = self.waiting.pop_front()?;
-            self.accepted_used -= 1;
-            return Some(CompletedRequest {
+            self.accepted.release(waiting.accepted);
+            return Some(CloseResult::Complete(CompletedRequest {
                 id: waiting.id,
                 delivery: DeliveryState::Deliver,
-            });
+            }));
         };
 
-        Self::release_accepted(&mut request, &mut self.accepted_used);
-        if request.wire == WireCredit::Budgeted {
-            self.wire_used -= 1;
-        }
-        Some(CompletedRequest {
-            id: request.id,
-            delivery: request.delivery,
+        Self::release_accepted(&mut request, &mut self.accepted);
+        Self::release_wire(request.wire, &mut self.wire);
+        Some(match request.local {
+            LocalState::Live { delivery, .. } => CloseResult::Complete(CompletedRequest {
+                id: request.id,
+                delivery,
+            }),
+            LocalState::Retired => CloseResult::Drained,
         })
     }
 
     pub(super) fn credit_usage(&self) -> CreditUsage {
         CreditUsage {
-            accepted: self.accepted_used,
-            wire: self.wire_used,
+            accepted: self.accepted.used(),
+            wire: self.wire.used(),
         }
     }
 
@@ -307,10 +381,40 @@ impl RequestLedger {
             || self.active_id() == Some(id)
     }
 
-    fn release_accepted(request: &mut WireRequest, accepted_used: &mut usize) {
-        if request.accepted {
-            request.accepted = false;
-            *accepted_used -= 1;
+    fn release_accepted(request: &mut WireRequest, pool: &mut PermitPool<Accepted>) {
+        if let Some(permit) = request.accepted.take() {
+            pool.release(permit);
+        }
+    }
+
+    fn release_wire(credit: WireCredit, pool: &mut PermitPool<Wire>) {
+        if let WireCredit::Budgeted(permit) = credit {
+            pool.release(permit);
+        }
+    }
+
+    fn cancel_wire(request: &mut WireRequest, accepted: &mut PermitPool<Accepted>) -> CancelResult {
+        match request.local {
+            LocalState::Live {
+                delivery: DeliveryState::Deliver,
+                body_bytes,
+            } => {
+                request.local = LocalState::Live {
+                    delivery: DeliveryState::Discard(DiscardReason::Cancelled),
+                    body_bytes,
+                };
+                Self::release_accepted(request, accepted);
+                CancelResult::WireRetained
+            }
+            LocalState::Live {
+                delivery: DeliveryState::Discard(DiscardReason::Cancelled),
+                ..
+            } => CancelResult::AlreadyCancelled,
+            LocalState::Live {
+                delivery: DeliveryState::Discard(DiscardReason::ResponseTooLarge),
+                ..
+            }
+            | LocalState::Retired => CancelResult::AlreadyRetired,
         }
     }
 }
@@ -406,10 +510,10 @@ mod tests {
         assert_eq!(ledger.begin(), Ok(RequestId::new(99)));
         assert_eq!(
             ledger.terminal(),
-            CompletedRequest {
+            TerminalResult::Complete(CompletedRequest {
                 id: RequestId::new(99),
                 delivery: DeliveryState::Deliver
-            }
+            })
         );
         assert_eq!(
             ledger.credit_usage(),
@@ -440,6 +544,10 @@ mod tests {
         assert_eq!(ledger.depths(), (0, 2, 0));
         assert_eq!(ledger.cancel(RequestId::new(2)), CancelResult::WireRetained);
         assert_eq!(
+            ledger.cancel(RequestId::new(2)),
+            CancelResult::AlreadyCancelled
+        );
+        assert_eq!(
             ledger.credit_usage(),
             CreditUsage {
                 accepted: 1,
@@ -457,13 +565,19 @@ mod tests {
             }
         );
         assert_eq!(
-            ledger.terminal().delivery,
-            DeliveryState::Discard(DiscardReason::Cancelled)
+            ledger.terminal(),
+            TerminalResult::Complete(CompletedRequest {
+                id: RequestId::new(1),
+                delivery: DeliveryState::Discard(DiscardReason::Cancelled)
+            })
         );
         assert_eq!(ledger.begin(), Ok(RequestId::new(2)));
         assert_eq!(
-            ledger.terminal().delivery,
-            DeliveryState::Discard(DiscardReason::Cancelled)
+            ledger.terminal(),
+            TerminalResult::Complete(CompletedRequest {
+                id: RequestId::new(2),
+                delivery: DeliveryState::Discard(DiscardReason::Cancelled)
+            })
         );
         assert_eq!(
             ledger.credit_usage(),
@@ -475,13 +589,13 @@ mod tests {
     }
 
     #[test]
-    fn body_overflow_discards_but_holds_wire_until_terminal() {
+    fn body_overflow_retires_local_state_but_holds_wire_until_terminal() {
         let mut ledger = RequestLedger::new(limits(1, 1, 5));
         ledger.admit(RequestId::new(1)).unwrap();
         ledger.commit_dispatch(RequestId::new(1)).unwrap();
         ledger.begin().unwrap();
         assert_eq!(ledger.body(3), BodyResult::Deliver);
-        assert_eq!(ledger.body(3), BodyResult::Overflowed);
+        assert_eq!(ledger.body(3), BodyResult::Overflowed(RequestId::new(1)));
         assert_eq!(
             ledger.body(1),
             BodyResult::Discard(DiscardReason::ResponseTooLarge)
@@ -494,9 +608,10 @@ mod tests {
             }
         );
         assert_eq!(
-            ledger.terminal().delivery,
-            DeliveryState::Discard(DiscardReason::ResponseTooLarge)
+            ledger.cancel(RequestId::new(1)),
+            CancelResult::AlreadyRetired
         );
+        assert_eq!(ledger.terminal(), TerminalResult::Drained);
         assert_eq!(
             ledger.credit_usage(),
             CreditUsage {
@@ -518,8 +633,10 @@ mod tests {
         ledger.begin().unwrap();
 
         let mut closed = Vec::new();
-        while let Some(request) = ledger.pop_for_close() {
-            closed.push(request.id);
+        while let Some(result) = ledger.pop_for_close() {
+            if let CloseResult::Complete(request) = result {
+                closed.push(request.id);
+            }
         }
         assert_eq!(
             closed,

@@ -19,6 +19,9 @@ pub(super) enum FramingEvent<'line> {
         kind: TerminalKind,
         header: FrameHeader,
     },
+    Exit {
+        reason: Option<&'line str>,
+    },
     Outside(&'line str),
 }
 
@@ -104,6 +107,14 @@ impl FramingCore {
                     kind: TerminalKind::Error,
                 })
             }
+            (FramingState::Outside, "%exit") => Ok(InspectedLine {
+                event: FramingEvent::Exit {
+                    reason: line.split_once(' ').map(|(_, reason)| reason),
+                },
+                next_state: self.state,
+                next_number: self.last_number,
+                diagnostic: None,
+            }),
             (FramingState::Outside, _) => Ok(InspectedLine {
                 event: FramingEvent::Outside(line),
                 next_state: self.state,
@@ -223,6 +234,16 @@ mod tests {
             inspect_and_commit(&mut framing, "%beginning 1 2 3"),
             Ok(FramingEvent::Outside("%beginning 1 2 3"))
         );
+        assert_eq!(
+            inspect_and_commit(&mut framing, "%exit-status 1"),
+            Ok(FramingEvent::Outside("%exit-status 1"))
+        );
+        assert_eq!(
+            inspect_and_commit(&mut framing, "%exit reason words"),
+            Ok(FramingEvent::Exit {
+                reason: Some("reason words")
+            })
+        );
         inspect_and_commit(&mut framing, "%begin 1 2 0").unwrap();
         assert_eq!(
             inspect_and_commit(&mut framing, "%ending is body"),
@@ -231,6 +252,10 @@ mod tests {
         assert_eq!(
             inspect_and_commit(&mut framing, "%window-renamed @1 name"),
             Ok(FramingEvent::Body("%window-renamed @1 name"))
+        );
+        assert_eq!(
+            inspect_and_commit(&mut framing, "%exit"),
+            Ok(FramingEvent::Body("%exit"))
         );
     }
 

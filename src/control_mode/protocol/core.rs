@@ -2,8 +2,8 @@ use super::framing::{FramingCore, FramingError, FramingEvent, NumberDiscontinuit
 #[cfg(test)]
 use super::ledger::CreditUsage;
 use super::ledger::{
-    AdmitError, BeginError, BodyResult, BootstrapError, CancelResult, DeliveryState, DiscardReason,
-    DispatchError, ProtocolLimits, RequestId, RequestLedger,
+    AdmitError, BeginError, BodyResult, BootstrapError, CancelResult, CloseResult, DeliveryState,
+    DiscardReason, DispatchError, ProtocolLimits, RequestId, RequestLedger, TerminalResult,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +148,7 @@ impl ProtocolCore {
             CancelResult::WireRetained => {
                 visitor.visit(ProtocolEffect::CancelAcknowledged(id));
             }
+            CancelResult::AlreadyCancelled | CancelResult::AlreadyRetired => {}
         }
     }
 
@@ -184,11 +185,23 @@ impl ProtocolCore {
                     line: body,
                 }),
                 BodyResult::Discard(_) => {}
-                BodyResult::Overflowed => {}
+                BodyResult::Overflowed(request) => {
+                    visitor.visit(ProtocolEffect::Complete {
+                        request,
+                        terminal: TerminalRecord {
+                            command_number: None,
+                            kind: CompletionKind::ResponseTooLarge,
+                        },
+                    });
+                    visitor.visit(ProtocolEffect::RetireLocal(request));
+                }
             },
             FramingEvent::Terminal { kind, header } => {
                 let completed = self.ledger.terminal();
                 self.framing.commit(inspected);
+                let TerminalResult::Complete(completed) = completed else {
+                    return Ok(());
+                };
                 let completion = match completed.delivery {
                     DeliveryState::Deliver => match kind {
                         TerminalKind::End => CompletionKind::End,
@@ -208,6 +221,9 @@ impl ProtocolCore {
                 });
                 visitor.visit(ProtocolEffect::RetireLocal(completed.id));
             }
+            FramingEvent::Exit { reason: _ } => {
+                self.close(CloseCause::Exit, visitor);
+            }
             FramingEvent::Outside(outside) => {
                 self.framing.commit(inspected);
                 visitor.visit(ProtocolEffect::OutsideLine(outside));
@@ -222,7 +238,10 @@ impl ProtocolCore {
         }
         self.closed = true;
         self.framing.reset();
-        while let Some(request) = self.ledger.pop_for_close() {
+        while let Some(result) = self.ledger.pop_for_close() {
+            let CloseResult::Complete(request) = result else {
+                continue;
+            };
             visitor.visit(ProtocolEffect::Complete {
                 request: request.id,
                 terminal: TerminalRecord {
@@ -433,7 +452,7 @@ mod tests {
         assert!(effects.0.contains(&OwnedEffect::Complete(
             RequestId::new(1),
             TerminalRecord {
-                command_number: Some(1),
+                command_number: None,
                 kind: CompletionKind::ResponseTooLarge
             }
         )));
@@ -453,6 +472,270 @@ mod tests {
                 accepted: 0,
                 wire: 0
             }
+        );
+    }
+
+    #[test]
+    fn cancel_middle_dispatched_request_preserves_fifo_and_body_isolation() {
+        let mut core = ProtocolCore::new(ProtocolLimits {
+            max_accepted: 3,
+            max_wire: 3,
+            max_body_bytes: 100,
+        });
+        let mut effects = Recorder::default();
+        for id in 1..=3 {
+            dispatch(&mut core, id, &mut effects);
+        }
+        core.cancel(RequestId::new(2), &mut effects);
+
+        for (number, body) in [(11, "first"), (12, "middle"), (13, "last")] {
+            core.push_line(&format!("%begin 1 {number} 0"), &mut effects)
+                .unwrap();
+            core.push_line(body, &mut effects).unwrap();
+            core.push_line(&format!("%end 1 {number} 0"), &mut effects)
+                .unwrap();
+        }
+
+        let bodies: Vec<_> = effects
+            .0
+            .iter()
+            .filter_map(|effect| match effect {
+                OwnedEffect::Body(id, body) => Some((*id, body.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bodies,
+            vec![(RequestId::new(1), "first"), (RequestId::new(3), "last")]
+        );
+        assert!(effects.0.contains(&OwnedEffect::Complete(
+            RequestId::new(2),
+            TerminalRecord {
+                command_number: Some(12),
+                kind: CompletionKind::Cancelled
+            }
+        )));
+    }
+
+    #[test]
+    fn error_terminal_completes_only_the_active_request() {
+        let mut core = ProtocolCore::new(limits());
+        let mut effects = Recorder::default();
+        dispatch(&mut core, 1, &mut effects);
+        dispatch(&mut core, 2, &mut effects);
+
+        core.push_line("%begin 1 1 0", &mut effects).unwrap();
+        core.push_line("%error 1 1 0", &mut effects).unwrap();
+
+        let completions: Vec<_> = effects
+            .0
+            .iter()
+            .filter_map(|effect| match effect {
+                OwnedEffect::Complete(id, terminal) => Some((*id, *terminal)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            completions,
+            vec![(
+                RequestId::new(1),
+                TerminalRecord {
+                    command_number: Some(1),
+                    kind: CompletionKind::Error
+                }
+            )]
+        );
+        assert_eq!(
+            core.credit_usage(),
+            CreditUsage {
+                accepted: 1,
+                wire: 1
+            }
+        );
+    }
+
+    #[test]
+    fn long_open_block_keeps_ownership_while_next_request_is_dispatched() {
+        let mut core = ProtocolCore::new(ProtocolLimits {
+            max_accepted: 4,
+            max_wire: 2,
+            max_body_bytes: 100,
+        });
+        let mut effects = Recorder::default();
+        dispatch(&mut core, 1, &mut effects);
+        dispatch(&mut core, 2, &mut effects);
+
+        core.push_line("%begin 1 1 0", &mut effects).unwrap();
+        for body in ["a", "still a", "%exit"] {
+            core.push_line(body, &mut effects).unwrap();
+        }
+        core.push_line("%end 1 1 0", &mut effects).unwrap();
+        core.push_line("%begin 2 2 0", &mut effects).unwrap();
+        core.push_line("b", &mut effects).unwrap();
+        core.push_line("%end 2 2 0", &mut effects).unwrap();
+
+        let bodies: Vec<_> = effects
+            .0
+            .iter()
+            .filter_map(|effect| match effect {
+                OwnedEffect::Body(id, body) => Some((*id, body.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bodies,
+            vec![
+                (RequestId::new(1), "a"),
+                (RequestId::new(1), "still a"),
+                (RequestId::new(1), "%exit"),
+                (RequestId::new(2), "b")
+            ]
+        );
+    }
+
+    #[test]
+    fn accepted_saturation_leaves_protocol_state_unchanged() {
+        let mut core = ProtocolCore::new(ProtocolLimits {
+            max_accepted: 1,
+            max_wire: 1,
+            max_body_bytes: 8,
+        });
+        let mut effects = Recorder::default();
+        core.submit(RequestId::new(1)).unwrap();
+        assert_eq!(
+            core.submit(RequestId::new(2)),
+            Err(SubmitError::Ledger(AdmitError::AcceptedFull))
+        );
+        assert_eq!(
+            core.credit_usage(),
+            CreditUsage {
+                accepted: 1,
+                wire: 0
+            }
+        );
+        core.commit_dispatch(RequestId::new(1), &mut effects)
+            .unwrap();
+        core.push_line("%begin 1 1 0", &mut effects).unwrap();
+        core.push_line("%end 1 1 0", &mut effects).unwrap();
+        assert_eq!(core.submit(RequestId::new(2)), Ok(()));
+    }
+
+    #[test]
+    fn exit_close_cause_closes_active_dispatched_and_waiting_requests_exactly_once() {
+        let mut core = ProtocolCore::new(limits());
+        let mut effects = Recorder::default();
+        dispatch(&mut core, 1, &mut effects);
+        dispatch(&mut core, 2, &mut effects);
+        core.submit(RequestId::new(3)).unwrap();
+        core.push_line("%begin 1 1 0", &mut effects).unwrap();
+
+        core.close(CloseCause::Exit, &mut effects);
+        core.close(CloseCause::Eof, &mut effects);
+
+        let completions: Vec<_> = effects
+            .0
+            .iter()
+            .filter_map(|effect| match effect {
+                OwnedEffect::Complete(id, terminal) => Some((*id, *terminal)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completions.len(), 3);
+        assert_eq!(
+            completions.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![RequestId::new(1), RequestId::new(2), RequestId::new(3)]
+        );
+        assert!(completions
+            .iter()
+            .all(|(_, terminal)| terminal.kind == CompletionKind::Closed(CloseCause::Exit)));
+        assert_eq!(
+            effects
+                .0
+                .iter()
+                .filter(|effect| matches!(effect, OwnedEffect::Close(CloseCause::Exit)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn only_exact_outside_exit_token_closes_protocol() {
+        let mut core = ProtocolCore::new(limits());
+        let mut effects = Recorder::default();
+        core.push_line("%exit-status 1", &mut effects).unwrap();
+        assert_eq!(
+            effects.0,
+            vec![OwnedEffect::Outside("%exit-status 1".into())]
+        );
+        core.push_line("%exit", &mut effects).unwrap();
+        assert_eq!(
+            effects.0.last(),
+            Some(&OwnedEffect::Close(CloseCause::Exit))
+        );
+        assert_eq!(
+            core.push_line("outside", &mut effects),
+            Err(ProtocolError::Closed)
+        );
+    }
+
+    #[test]
+    fn overflow_completes_immediately_and_terminal_only_drains_wire() {
+        let mut core = ProtocolCore::new(limits());
+        let mut effects = Recorder::default();
+        dispatch(&mut core, 1, &mut effects);
+        core.push_line("%begin 1 1 0", &mut effects).unwrap();
+        core.push_line("12345678", &mut effects).unwrap();
+
+        let before_overflow = effects.0.len();
+        core.push_line("x", &mut effects).unwrap();
+        assert_eq!(
+            &effects.0[before_overflow..],
+            &[
+                OwnedEffect::Complete(
+                    RequestId::new(1),
+                    TerminalRecord {
+                        command_number: None,
+                        kind: CompletionKind::ResponseTooLarge
+                    }
+                ),
+                OwnedEffect::Retire(RequestId::new(1))
+            ]
+        );
+        assert_eq!(
+            core.credit_usage(),
+            CreditUsage {
+                accepted: 0,
+                wire: 1
+            }
+        );
+
+        core.cancel(RequestId::new(1), &mut effects);
+        core.push_line("%end 1 1 0", &mut effects).unwrap();
+        assert_eq!(effects.0.len(), before_overflow + 2);
+        assert_eq!(
+            core.credit_usage(),
+            CreditUsage {
+                accepted: 0,
+                wire: 0
+            }
+        );
+    }
+
+    #[test]
+    fn repeated_cancellation_emits_one_acknowledgement() {
+        let mut core = ProtocolCore::new(limits());
+        let mut effects = Recorder::default();
+        dispatch(&mut core, 1, &mut effects);
+        core.cancel(RequestId::new(1), &mut effects);
+        core.cancel(RequestId::new(1), &mut effects);
+
+        assert_eq!(
+            effects
+                .0
+                .iter()
+                .filter(|effect| { **effect == OwnedEffect::Cancelled(RequestId::new(1)) })
+                .count(),
+            1
         );
     }
 
