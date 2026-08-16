@@ -132,6 +132,27 @@ impl OutboundProducer {
         close_shared(&self.shared);
     }
 
+    /// Stops admission and discards commands not yet owned by the writer.
+    /// Entries are dropped after releasing the queue lock because dropping an
+    /// envelope returns command-memory permits through the same shared state.
+    pub(crate) fn abort(&self) {
+        let (queued, wake) = {
+            let mut state = self.shared.state.lock().unwrap();
+            state.closed = true;
+            state.wake_pending = true;
+            state.usage.queued = 0;
+            (
+                std::mem::take(&mut state.queue),
+                state.consumer_waker.clone(),
+            )
+        };
+        self.shared.ready.notify_all();
+        drop(queued);
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn usage(&self) -> OutboundUsage {
         self.shared.state.lock().unwrap().usage
@@ -169,7 +190,7 @@ impl OutboundReservation for QueueReservation {
 
         let (wake, retained) = {
             let mut state = self.shared.state.lock().unwrap();
-            if state.receiver_alive {
+            if state.receiver_alive && !state.closed {
                 state.queue.push_back(entry);
                 state.usage.queued += 1;
                 state.wake_pending = true;
@@ -683,6 +704,41 @@ mod tests {
         assert_eq!(clone.try_reserve(1).err(), Some(ReserveError::Closed));
         clone.close();
         clone.close();
+    }
+
+    #[test]
+    fn abort_discards_queued_entries_and_releases_all_capacity() {
+        let (producer, consumer) = outbound_queue(limits(2, 6));
+        let mut store = CommandStore::new(6);
+        publish(&producer, &mut store, RequestId::from_parts(0, 1), b"abc");
+        publish(&producer, &mut store, RequestId::from_parts(1, 1), b"def");
+
+        producer.abort();
+        producer.abort();
+
+        assert_eq!(producer.usage(), OutboundUsage::default());
+        assert_eq!(store.used_bytes(), 0);
+        assert!(matches!(producer.try_reserve(1), Err(ReserveError::Closed)));
+        let mut writer = OutboundWriter::new(Vec::new(), consumer, WriterFeedback::new());
+        assert_eq!(writer.pump_once(), PumpResult::Closed);
+        assert!(writer.into_inner().is_empty());
+    }
+
+    #[test]
+    fn reservation_cannot_publish_after_abort() {
+        let (producer, consumer) = outbound_queue(limits(1, 3));
+        let reservation = producer.try_reserve(3).unwrap();
+        let mut store = CommandStore::new(3);
+        let request = RequestId::from_parts(0, 1);
+        store.insert(request, Bytes::from_static(b"abc")).unwrap();
+
+        producer.abort();
+        reservation.publish(store.take_for_dispatch(request).unwrap());
+
+        assert_eq!(producer.usage(), OutboundUsage::default());
+        assert_eq!(store.used_bytes(), 0);
+        let mut writer = OutboundWriter::new(Vec::new(), consumer, WriterFeedback::new());
+        assert_eq!(writer.pump_once(), PumpResult::Closed);
     }
 
     #[test]
