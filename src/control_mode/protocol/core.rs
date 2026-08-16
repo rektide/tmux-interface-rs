@@ -30,6 +30,7 @@ pub(crate) enum CloseCause {
     Exit,
     WriterFailure,
     ProtocolError,
+    DriverDropped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +77,7 @@ pub(crate) enum SubmitError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum StartupError {
+pub(crate) enum StartupError {
     Closed,
     Ledger(BootstrapError),
 }
@@ -110,7 +111,7 @@ impl ProtocolCore {
         }
     }
 
-    pub(super) fn bootstrap_startup(&mut self, id: RequestId) -> Result<(), StartupError> {
+    pub(crate) fn bootstrap_startup(&mut self, id: RequestId) -> Result<(), StartupError> {
         if self.closed {
             return Err(StartupError::Closed);
         }

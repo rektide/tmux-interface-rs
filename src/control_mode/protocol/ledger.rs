@@ -104,7 +104,7 @@ pub(crate) enum AdmitError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BootstrapError {
+pub(crate) enum BootstrapError {
     AlreadyInstalled,
     LedgerNotEmpty,
     DuplicateId,

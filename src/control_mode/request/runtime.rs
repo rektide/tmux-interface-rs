@@ -7,7 +7,7 @@ use bytes::Bytes;
 
 use crate::control_mode::protocol::{
     CloseCause, CommitDispatchError, DeliveryRetirement, EffectVisitor, ProtocolCore,
-    ProtocolEffect, ProtocolError, ProtocolLimits, SubmitError,
+    ProtocolEffect, ProtocolError, ProtocolLimits, StartupError, SubmitError,
 };
 
 use super::{
@@ -37,6 +37,12 @@ pub(crate) enum DispatchRequestError {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BootstrapStartupError {
+    Registry(RegistryError),
+    Protocol(StartupError),
+}
+
 pub(crate) trait OutboundReservation {
     fn publish(self, envelope: CommandEnvelope);
 }
@@ -52,14 +58,19 @@ pub(crate) struct RequestRuntime {
     cancel_receiver: Receiver<RequestId>,
     scan_needed: Arc<AtomicBool>,
     driver_waker: Arc<DriverWaker>,
+    ordinary_route_capacity: usize,
+    startup_request: Option<RequestId>,
 }
 
 impl RequestRuntime {
     pub(crate) fn new(limits: RequestRuntimeLimits) -> Self {
-        let max_routes = limits
+        let ordinary_route_capacity = limits
             .protocol
             .max_accepted
             .checked_add(limits.protocol.max_wire)
+            .expect("request registry capacity overflow");
+        let max_routes = ordinary_route_capacity
+            .checked_add(1)
             .expect("request registry capacity overflow");
         let (cancel_sender, cancel_receiver) = sync_channel(limits.protocol.max_accepted.min(8));
         Self {
@@ -73,7 +84,27 @@ impl RequestRuntime {
             cancel_receiver,
             scan_needed: Arc::new(AtomicBool::new(false)),
             driver_waker: Arc::new(DriverWaker::new()),
+            ordinary_route_capacity,
+            startup_request: None,
         }
+    }
+
+    pub(crate) fn bootstrap_startup(
+        &mut self,
+        route: Box<dyn RequestRoute>,
+    ) -> Result<RequestId, BootstrapStartupError> {
+        let request = self
+            .routes
+            .insert(route, Arc::new(RequestControl::new()))
+            .map_err(BootstrapStartupError::Registry)?;
+        if let Err(error) = self.protocol.bootstrap_startup(request) {
+            self.routes
+                .remove(request)
+                .expect("startup owns the inserted route");
+            return Err(BootstrapStartupError::Protocol(error));
+        }
+        self.startup_request = Some(request);
+        Ok(request)
     }
 
     pub(crate) fn admit(
@@ -82,6 +113,10 @@ impl RequestRuntime {
         route: Box<dyn RequestRoute>,
     ) -> Result<SubmittedRequest, AdmitRequestError> {
         self.reconcile_cancellations();
+        let ordinary_routes = self.routes.len() - usize::from(self.startup_request.is_some());
+        if ordinary_routes >= self.ordinary_route_capacity {
+            return Err(AdmitRequestError::Registry(RegistryError::Full));
+        }
         let control = Arc::new(RequestControl::new());
         let request = self
             .routes
@@ -163,8 +198,15 @@ impl RequestRuntime {
             };
             self.protocol.push_line(line, &mut visitor)
         };
+        let retirement = match result {
+            Ok(retirement) => retirement,
+            Err(error) => {
+                self.close(CloseCause::ProtocolError);
+                return Err(error);
+            }
+        };
         self.reconcile_observed_cancellations();
-        if let Ok(Some(retirement)) = result {
+        if let Some(retirement) = retirement {
             let mut visitor = RuntimeVisitor {
                 routes: &mut self.routes,
                 retirements: &mut self.retirements,
@@ -174,7 +216,7 @@ impl RequestRuntime {
             self.protocol.retire_delivery(retirement, &mut visitor);
         }
         self.reconcile_retirements();
-        result.map(|_| ())
+        Ok(())
     }
 
     pub(crate) fn replace_driver_waker(&self, waker: Waker) {
@@ -182,6 +224,7 @@ impl RequestRuntime {
     }
 
     pub(crate) fn on_wake(&mut self) {
+        self.driver_waker.clear_pending();
         self.reconcile_cancellations();
     }
 
@@ -247,6 +290,9 @@ impl RequestRuntime {
         for index in 0..self.retirements.len() {
             let request = self.retirements[index];
             self.routes.remove(request);
+            if self.startup_request == Some(request) {
+                self.startup_request = None;
+            }
             if let Ok(envelope) = self.commands.remove_for_cancel(request) {
                 drop(envelope);
             }
@@ -264,6 +310,12 @@ impl RequestRuntime {
             accepted: credit.accepted,
             wire: credit.wire,
         }
+    }
+}
+
+impl Drop for RequestRuntime {
+    fn drop(&mut self) {
+        self.close(CloseCause::DriverDropped);
     }
 }
 
@@ -570,6 +622,62 @@ mod tests {
     }
 
     #[test]
+    fn startup_routes_first_block_without_consuming_budgets_or_commands() {
+        let mut runtime = RequestRuntime::new(limits(0, 0));
+        let (route, lines, terminals) = recording_route();
+        let request = runtime.bootstrap_startup(route).unwrap();
+
+        assert_eq!(runtime.usage().routes, 1);
+        assert_eq!(runtime.usage().commands, 0);
+        assert_eq!(runtime.usage().accepted, 0);
+        assert_eq!(runtime.usage().wire, 0);
+        for line in ["%begin 1 1 0", "startup", "%end 1 1 0"] {
+            runtime.on_line(line).unwrap();
+        }
+
+        assert_eq!(&*lines.lock().unwrap(), &["startup"]);
+        assert_eq!(terminals.lock().unwrap()[0].kind, CompletionKind::End);
+        assert_eq!(runtime.usage(), RuntimeUsage::default());
+        assert_eq!(request.slot(), 0);
+    }
+
+    #[test]
+    fn startup_route_capacity_is_reused_by_ordinary_admission() {
+        let mut runtime = RequestRuntime::new(limits(1, 1));
+        let (startup_route, _, _) = recording_route();
+        let startup = runtime.bootstrap_startup(startup_route).unwrap();
+        runtime.on_line("%begin 1 1 0").unwrap();
+        runtime.on_line("%end 1 1 0").unwrap();
+
+        let (route, _, terminals) = recording_route();
+        let ordinary = runtime.admit(Bytes::from_static(b"x"), route).unwrap();
+        assert_eq!(startup.slot(), ordinary.id().slot());
+        assert_ne!(startup.generation(), ordinary.id().generation());
+        let envelopes = dispatch(&mut runtime, ordinary.id());
+        runtime.on_line("%begin 2 2 0").unwrap();
+        runtime.on_line("%end 2 2 0").unwrap();
+
+        assert_eq!(terminals.lock().unwrap()[0].kind, CompletionKind::End);
+        envelopes.lock().unwrap().clear();
+        assert_eq!(runtime.usage(), RuntimeUsage::default());
+    }
+
+    #[test]
+    fn failed_second_startup_rolls_back_its_route() {
+        let mut runtime = RequestRuntime::new(limits(1, 1));
+        let (first_route, _, _) = recording_route();
+        runtime.bootstrap_startup(first_route).unwrap();
+        let baseline = runtime.usage();
+        let (second_route, _, _) = recording_route();
+
+        assert!(matches!(
+            runtime.bootstrap_startup(second_route),
+            Err(BootstrapStartupError::Protocol(_))
+        ));
+        assert_eq!(runtime.usage(), baseline);
+    }
+
+    #[test]
     fn collect_reply_and_receipt_survive_route_removal() {
         let mut runtime = RequestRuntime::new(limits(1, 1));
         let (route, reply) = CollectRoute::new(LinesCommand(Vec::new()));
@@ -741,6 +849,105 @@ mod tests {
     }
 
     #[test]
+    fn runtime_drop_completes_retained_reply_receipt_and_receiver() {
+        let mut runtime = RequestRuntime::new(limits(2, 1));
+        let (collect_route, reply) = CollectRoute::new(LinesCommand(Vec::new()));
+        let receipt = reply.completion();
+        let collect_request = runtime
+            .admit(Bytes::from_static(b"collect"), Box::new(collect_route))
+            .unwrap();
+
+        let (producer, claim, receiver_receipt) =
+            super::super::RequestProducer::new(super::super::MailboxLimits {
+                max_items: 1,
+                max_bytes: 1,
+            });
+        let receiver = claim.into_sync().unwrap();
+        let stream_request = runtime
+            .admit(
+                Bytes::from_static(b"stream"),
+                Box::new(super::super::CellRoute::new(producer, |line: &str| {
+                    (line.to_string(), line.len())
+                })),
+            )
+            .unwrap();
+        drop(runtime);
+
+        let closed = TerminalRecord {
+            command_number: None,
+            kind: CompletionKind::Closed(CloseCause::DriverDropped),
+        };
+        assert!(matches!(reply.recv(), Err(Error::Tmux(_))));
+        assert_eq!(receipt.terminal(), Some(closed));
+        assert_eq!(receiver.recv(), Err(closed));
+        assert_eq!(receiver_receipt.terminal(), Some(closed));
+        drop((collect_request, stream_request));
+    }
+
+    #[test]
+    fn explicit_close_then_drop_completes_route_once() {
+        let terminals = {
+            let mut runtime = RequestRuntime::new(limits(1, 1));
+            let (route, _, terminals) = recording_route();
+            let request = runtime.admit(Bytes::from_static(b"x"), route).unwrap();
+            runtime.close(CloseCause::Eof);
+            assert_eq!(terminals.lock().unwrap().len(), 1);
+            drop(request);
+            terminals
+        };
+
+        assert_eq!(terminals.lock().unwrap().len(), 1);
+        assert_eq!(
+            terminals.lock().unwrap()[0].kind,
+            CompletionKind::Closed(CloseCause::Eof)
+        );
+    }
+
+    #[test]
+    fn protocol_error_fatally_closes_active_dispatched_and_waiting_routes() {
+        let mut runtime = RequestRuntime::new(limits(3, 2));
+        let mut requests = Vec::new();
+        let mut terminals = Vec::new();
+        for _ in 0..3 {
+            let (route, _, route_terminals) = recording_route();
+            requests.push(runtime.admit(Bytes::from_static(b"x"), route).unwrap());
+            terminals.push(route_terminals);
+        }
+        let first_envelopes = dispatch(&mut runtime, requests[0].id());
+        let second_envelopes = dispatch(&mut runtime, requests[1].id());
+        runtime.on_line("%begin 1 1 0").unwrap();
+
+        let error = runtime.on_line("%end 2 2 0").unwrap_err();
+
+        assert!(matches!(error, ProtocolError::Framing(_)));
+        assert!(terminals.iter().all(|route_terminals| {
+            route_terminals.lock().unwrap().as_slice()
+                == [TerminalRecord {
+                    command_number: None,
+                    kind: CompletionKind::Closed(CloseCause::ProtocolError),
+                }]
+        }));
+        assert_eq!(runtime.usage().routes, 0);
+        assert_eq!(runtime.usage().commands, 0);
+        assert_eq!(runtime.usage().accepted, 0);
+        assert_eq!(runtime.usage().wire, 0);
+
+        let (late_route, _, _) = recording_route();
+        assert!(matches!(
+            runtime.admit(Bytes::from_static(b"late"), late_route),
+            Err(AdmitRequestError::Protocol(SubmitError::Closed))
+        ));
+        assert_eq!(runtime.on_line("outside"), Err(ProtocolError::Closed));
+        assert!(terminals
+            .iter()
+            .all(|route_terminals| route_terminals.lock().unwrap().len() == 1));
+
+        first_envelopes.lock().unwrap().clear();
+        second_envelopes.lock().unwrap().clear();
+        assert_eq!(runtime.usage(), RuntimeUsage::default());
+    }
+
+    #[test]
     fn priority_lane_overflow_scans_every_live_request() {
         let mut configured = limits(12, 1);
         configured.max_command_bytes = 12;
@@ -792,6 +999,26 @@ mod tests {
 
         assert_eq!(wake.0.load(Ordering::SeqCst), 1);
         assert_eq!(terminals.lock().unwrap().len(), 1);
+        assert_eq!(runtime.usage(), RuntimeUsage::default());
+    }
+
+    #[test]
+    fn cancellation_between_reconciliation_and_registration_wakes_new_driver() {
+        let mut runtime = RequestRuntime::new(limits(1, 1));
+        let (route, _, terminals) = recording_route();
+        let (_, cancel) = runtime
+            .admit(Bytes::from_static(b"x"), route)
+            .unwrap()
+            .into_parts();
+        runtime.on_wake();
+
+        cancel.cancel();
+        let wake = Arc::new(CountWake(AtomicUsize::new(0)));
+        runtime.replace_driver_waker(Waker::from(Arc::clone(&wake)));
+
+        assert_eq!(wake.0.load(Ordering::SeqCst), 1);
+        runtime.on_wake();
+        assert_eq!(terminals.lock().unwrap()[0].kind, CompletionKind::Cancelled);
         assert_eq!(runtime.usage(), RuntimeUsage::default());
     }
 
