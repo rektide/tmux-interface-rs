@@ -37,6 +37,8 @@ pub(crate) mod protocol;
 #[allow(dead_code)]
 pub(crate) mod request;
 pub mod session;
+#[allow(dead_code)]
+pub(crate) mod transport;
 pub mod typed;
 
 pub use command::*;
