@@ -89,9 +89,7 @@ mod tests {
             RouteFeedback::Accepted
         }
 
-        fn on_terminal(&mut self, _: TerminalRecord) -> RouteFeedback {
-            RouteFeedback::Completed
-        }
+        fn on_terminal(&mut self, _: TerminalRecord) {}
     }
 
     #[test]
@@ -127,9 +125,7 @@ mod tests {
                 self.0 += 1;
                 RouteFeedback::Accepted
             }
-            fn on_terminal(&mut self, _: TerminalRecord) -> RouteFeedback {
-                RouteFeedback::Completed
-            }
+            fn on_terminal(&mut self, _: TerminalRecord) {}
         }
 
         let mut registry = RequestRegistry::new(2);

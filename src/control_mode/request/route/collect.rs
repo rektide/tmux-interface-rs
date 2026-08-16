@@ -59,9 +59,9 @@ where
         RouteFeedback::Accepted
     }
 
-    fn on_terminal(&mut self, terminal: TerminalRecord) -> RouteFeedback {
+    fn on_terminal(&mut self, terminal: TerminalRecord) {
         let Some(command) = self.command.take() else {
-            return RouteFeedback::Completed;
+            return;
         };
         let result = match terminal.kind {
             CompletionKind::End => command.finish(),
@@ -73,6 +73,12 @@ where
             CompletionKind::ResponseTooLarge => Err(Error::Tmux(
                 "response exceeded configured limit".to_string(),
             )),
+            CompletionKind::ConsumerTooSlow => {
+                Err(Error::Tmux("response consumer was too slow".to_string()))
+            }
+            CompletionKind::MalformedBody => {
+                Err(Error::Tmux("response body was malformed".to_string()))
+            }
             CompletionKind::Closed(cause) => Err(Error::Tmux(format!("session closed: {cause:?}"))),
         };
         *self
@@ -80,7 +86,6 @@ where
             .state
             .lock()
             .expect("collect reply lock poisoned") = Some(result);
-        RouteFeedback::Completed
     }
 }
 
@@ -131,8 +136,8 @@ mod tests {
             kind: CompletionKind::End,
         };
 
-        assert_eq!(route.on_terminal(terminal), RouteFeedback::Completed);
-        assert_eq!(route.on_terminal(terminal), RouteFeedback::Completed);
+        route.on_terminal(terminal);
+        route.on_terminal(terminal);
         assert_eq!(reply.take().unwrap().unwrap(), vec!["one", "two"]);
         assert_eq!(finishes.load(Ordering::SeqCst), 1);
     }
@@ -143,6 +148,8 @@ mod tests {
             CompletionKind::Error,
             CompletionKind::Cancelled,
             CompletionKind::ResponseTooLarge,
+            CompletionKind::ConsumerTooSlow,
+            CompletionKind::MalformedBody,
             CompletionKind::Closed(CloseCause::Eof),
         ] {
             let finishes = Arc::new(AtomicUsize::new(0));

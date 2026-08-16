@@ -1,8 +1,8 @@
 use bytes::Bytes;
 
 use crate::control_mode::protocol::{
-    CloseCause, CommitDispatchError, EffectVisitor, ProtocolCore, ProtocolEffect, ProtocolError,
-    ProtocolLimits, SubmitError,
+    CloseCause, CommitDispatchError, DeliveryRetirement, EffectVisitor, ProtocolCore,
+    ProtocolEffect, ProtocolError, ProtocolLimits, SubmitError,
 };
 
 use super::{
@@ -13,7 +13,8 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RequestRuntimeLimits {
     pub(crate) protocol: ProtocolLimits,
-    pub(crate) max_routes: usize,
+    /// Maximum logical encoded command bytes retained across queued and
+    /// published commands. The future command encoder will define allocation.
     pub(crate) max_command_bytes: usize,
 }
 
@@ -30,18 +31,8 @@ pub(crate) enum DispatchRequestError {
     Protocol(CommitDispatchError),
 }
 
-/// Owns a caller-provided outbound reservation and the command whose memory
-/// permit must move into that reserved slot. S5 will define the reservation's
-/// concrete queue type and infallible publication operation.
-pub(crate) struct DispatchTransfer<R> {
-    reservation: R,
-    envelope: CommandEnvelope,
-}
-
-impl<R> DispatchTransfer<R> {
-    pub(crate) fn into_parts(self) -> (R, CommandEnvelope) {
-        (self.reservation, self.envelope)
-    }
+pub(crate) trait OutboundReservation {
+    fn publish(self, envelope: CommandEnvelope);
 }
 
 pub(crate) struct RequestRuntime {
@@ -49,15 +40,22 @@ pub(crate) struct RequestRuntime {
     commands: CommandStore,
     routes: RequestRegistry,
     retirements: Vec<RequestId>,
+    route_retirement: Option<DeliveryRetirement>,
 }
 
 impl RequestRuntime {
     pub(crate) fn new(limits: RequestRuntimeLimits) -> Self {
+        let max_routes = limits
+            .protocol
+            .max_accepted
+            .checked_add(limits.protocol.max_wire)
+            .expect("request registry capacity overflow");
         Self {
             protocol: ProtocolCore::new(limits.protocol),
             commands: CommandStore::new(limits.max_command_bytes),
-            routes: RequestRegistry::new(limits.max_routes),
+            routes: RequestRegistry::new(max_routes),
             retirements: Vec::new(),
+            route_retirement: None,
         }
     }
 
@@ -90,15 +88,14 @@ impl RequestRuntime {
         Ok(request)
     }
 
-    /// `reservation` must represent capacity acquired from the future S5
-    /// outbound queue. It is dropped on any failure; the envelope is restored
-    /// if protocol commit fails and is returned only after FIFO ownership and
-    /// wire credit have committed.
-    pub(crate) fn dispatch_into_reserved<R>(
+    /// The caller acquires outbound capacity before entering this transition.
+    /// Protocol commit is followed by infallible publication; failure restores
+    /// the envelope and releases the unconsumed reservation.
+    pub(crate) fn dispatch_into_reserved<R: OutboundReservation>(
         &mut self,
         request: RequestId,
         reservation: R,
-    ) -> Result<DispatchTransfer<R>, DispatchRequestError> {
+    ) -> Result<(), DispatchRequestError> {
         let envelope = self
             .commands
             .take_for_dispatch(request)
@@ -107,6 +104,7 @@ impl RequestRuntime {
             let mut visitor = RuntimeVisitor {
                 routes: &mut self.routes,
                 retirements: &mut self.retirements,
+                route_retirement: &mut self.route_retirement,
             };
             self.protocol.commit_dispatch(request, &mut visitor)
         };
@@ -114,11 +112,9 @@ impl RequestRuntime {
             self.commands.restore(envelope);
             return Err(DispatchRequestError::Protocol(error));
         }
+        reservation.publish(envelope);
         self.reconcile_retirements();
-        Ok(DispatchTransfer {
-            reservation,
-            envelope,
-        })
+        Ok(())
     }
 
     pub(crate) fn on_line(&mut self, line: &str) -> Result<(), ProtocolError> {
@@ -126,11 +122,20 @@ impl RequestRuntime {
             let mut visitor = RuntimeVisitor {
                 routes: &mut self.routes,
                 retirements: &mut self.retirements,
+                route_retirement: &mut self.route_retirement,
             };
             self.protocol.push_line(line, &mut visitor)
         };
+        if let Ok(Some(retirement)) = result {
+            let mut visitor = RuntimeVisitor {
+                routes: &mut self.routes,
+                retirements: &mut self.retirements,
+                route_retirement: &mut self.route_retirement,
+            };
+            self.protocol.retire_delivery(retirement, &mut visitor);
+        }
         self.reconcile_retirements();
-        result
+        result.map(|_| ())
     }
 
     pub(crate) fn cancel(&mut self, request: RequestId) {
@@ -138,6 +143,7 @@ impl RequestRuntime {
             let mut visitor = RuntimeVisitor {
                 routes: &mut self.routes,
                 retirements: &mut self.retirements,
+                route_retirement: &mut self.route_retirement,
             };
             self.protocol.cancel(request, &mut visitor);
         }
@@ -149,6 +155,7 @@ impl RequestRuntime {
             let mut visitor = RuntimeVisitor {
                 routes: &mut self.routes,
                 retirements: &mut self.retirements,
+                route_retirement: &mut self.route_retirement,
             };
             self.protocol.close(cause, &mut visitor);
         }
@@ -182,6 +189,7 @@ impl RequestRuntime {
 struct RuntimeVisitor<'state> {
     routes: &'state mut RequestRegistry,
     retirements: &'state mut Vec<RequestId>,
+    route_retirement: &'state mut Option<DeliveryRetirement>,
 }
 
 impl EffectVisitor for RuntimeVisitor<'_> {
@@ -189,7 +197,13 @@ impl EffectVisitor for RuntimeVisitor<'_> {
         match effect {
             ProtocolEffect::RouteBody { request, line } => {
                 if let Some(route) = self.routes.get_mut(request) {
-                    route.on_body(line);
+                    if let super::RouteFeedback::Retire(reason) = route.on_body(line) {
+                        assert!(
+                            self.route_retirement.is_none(),
+                            "route retirement scratch was not consumed"
+                        );
+                        *self.route_retirement = Some(DeliveryRetirement { request, reason });
+                    }
                 }
             }
             ProtocolEffect::Complete { request, terminal } => {
@@ -204,6 +218,10 @@ impl EffectVisitor for RuntimeVisitor<'_> {
             | ProtocolEffect::Diagnostic(_)
             | ProtocolEffect::Close(_) => {}
         }
+    }
+
+    fn take_route_retirement(&mut self) -> Option<DeliveryRetirement> {
+        self.route_retirement.take()
     }
 }
 
@@ -224,18 +242,17 @@ mod tests {
 
     use super::*;
     use crate::control_mode::command::Command;
-    use crate::control_mode::protocol::{CompletionKind, TerminalRecord};
+    use crate::control_mode::protocol::{CompletionKind, DiscardReason, TerminalRecord};
     use crate::control_mode::request::{CollectRoute, RouteFeedback};
     use crate::Error;
 
-    fn limits(max_accepted: usize, max_wire: usize, max_routes: usize) -> RequestRuntimeLimits {
+    fn limits(max_accepted: usize, max_wire: usize) -> RequestRuntimeLimits {
         RequestRuntimeLimits {
             protocol: ProtocolLimits {
                 max_accepted,
                 max_wire,
                 max_body_bytes: 32,
             },
-            max_routes,
             max_command_bytes: 16,
         }
     }
@@ -257,9 +274,8 @@ mod tests {
             RouteFeedback::Accepted
         }
 
-        fn on_terminal(&mut self, terminal: TerminalRecord) -> RouteFeedback {
+        fn on_terminal(&mut self, terminal: TerminalRecord) {
             self.terminals.lock().unwrap().push(terminal);
-            RouteFeedback::Completed
         }
     }
 
@@ -276,17 +292,28 @@ mod tests {
         )
     }
 
-    fn dispatch(runtime: &mut RequestRuntime, request: RequestId) -> CommandEnvelope {
+    struct Published(Arc<Mutex<Vec<CommandEnvelope>>>);
+
+    impl OutboundReservation for Published {
+        fn publish(self, envelope: CommandEnvelope) {
+            self.0.lock().unwrap().push(envelope);
+        }
+    }
+
+    fn dispatch(
+        runtime: &mut RequestRuntime,
+        request: RequestId,
+    ) -> Arc<Mutex<Vec<CommandEnvelope>>> {
+        let published = Arc::new(Mutex::new(Vec::new()));
         runtime
-            .dispatch_into_reserved(request, ())
-            .unwrap()
-            .into_parts()
-            .1
+            .dispatch_into_reserved(request, Published(Arc::clone(&published)))
+            .unwrap();
+        published
     }
 
     #[test]
     fn admission_rolls_back_registry_failure() {
-        let mut runtime = RequestRuntime::new(limits(2, 1, 0));
+        let mut runtime = RequestRuntime::new(limits(0, 0));
         let (route, _, _) = recording_route();
         assert!(matches!(
             runtime.admit(Bytes::from_static(b"one"), route),
@@ -297,7 +324,7 @@ mod tests {
 
     #[test]
     fn admission_rolls_back_command_failure() {
-        let mut configured = limits(2, 1, 2);
+        let mut configured = limits(2, 1);
         configured.max_command_bytes = 2;
         let mut runtime = RequestRuntime::new(configured);
         let (route, _, _) = recording_route();
@@ -312,7 +339,7 @@ mod tests {
 
     #[test]
     fn admission_rolls_back_protocol_failure() {
-        let mut runtime = RequestRuntime::new(limits(1, 1, 2));
+        let mut runtime = RequestRuntime::new(limits(1, 1));
         let (first_route, _, _) = recording_route();
         runtime
             .admit(Bytes::from_static(b"one"), first_route)
@@ -328,41 +355,80 @@ mod tests {
 
     #[test]
     fn dispatch_restores_envelope_and_releases_reservation_on_protocol_failure() {
-        struct Reservation(Arc<AtomicUsize>);
+        struct Reservation {
+            released: Arc<AtomicUsize>,
+            published: Arc<AtomicUsize>,
+        }
         impl Drop for Reservation {
             fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::SeqCst);
+                self.released.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl OutboundReservation for Reservation {
+            fn publish(self, _: CommandEnvelope) {
+                self.published.fetch_add(1, Ordering::SeqCst);
             }
         }
 
-        let mut runtime = RequestRuntime::new(limits(2, 1, 2));
+        let mut runtime = RequestRuntime::new(limits(2, 1));
         let (first_route, _, _) = recording_route();
         let first = runtime
             .admit(Bytes::from_static(b"one"), first_route)
             .unwrap();
-        let first_envelope = dispatch(&mut runtime, first);
+        let first_envelopes = dispatch(&mut runtime, first);
         let (second_route, _, _) = recording_route();
         let second = runtime
             .admit(Bytes::from_static(b"two"), second_route)
             .unwrap();
         let released = Arc::new(AtomicUsize::new(0));
+        let published = Arc::new(AtomicUsize::new(0));
 
         assert!(matches!(
-            runtime.dispatch_into_reserved(second, Reservation(Arc::clone(&released))),
+            runtime.dispatch_into_reserved(
+                second,
+                Reservation {
+                    released: Arc::clone(&released),
+                    published: Arc::clone(&published),
+                }
+            ),
             Err(DispatchRequestError::Protocol(_))
         ));
         assert_eq!(released.load(Ordering::SeqCst), 1);
+        assert_eq!(published.load(Ordering::SeqCst), 0);
         assert_eq!(runtime.usage().commands, 1);
         assert_eq!(runtime.usage().command_bytes, 6);
-        drop(first_envelope);
+        first_envelopes.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn successful_dispatch_publishes_exactly_once() {
+        struct Reservation(Arc<AtomicUsize>);
+        impl OutboundReservation for Reservation {
+            fn publish(self, envelope: CommandEnvelope) {
+                assert_eq!(envelope.wire(), &Bytes::from_static(b"cmd"));
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let mut runtime = RequestRuntime::new(limits(1, 1));
+        let (route, _, _) = recording_route();
+        let request = runtime.admit(Bytes::from_static(b"cmd"), route).unwrap();
+        let published = Arc::new(AtomicUsize::new(0));
+        runtime
+            .dispatch_into_reserved(request, Reservation(Arc::clone(&published)))
+            .unwrap();
+
+        assert_eq!(published.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.usage().commands, 0);
+        assert_eq!(runtime.usage().command_bytes, 0);
     }
 
     #[test]
     fn body_and_terminal_route_statefully_then_cleanup() {
-        let mut runtime = RequestRuntime::new(limits(1, 1, 1));
+        let mut runtime = RequestRuntime::new(limits(1, 1));
         let (route, lines, terminals) = recording_route();
         let request = runtime.admit(Bytes::from_static(b"cmd"), route).unwrap();
-        let envelope = dispatch(&mut runtime, request);
+        let envelopes = dispatch(&mut runtime, request);
 
         for line in ["%begin 1 10 0", "alpha", "beta", "%end 1 10 0"] {
             runtime.on_line(line).unwrap();
@@ -379,7 +445,7 @@ mod tests {
         assert_eq!(runtime.usage().accepted, 0);
         assert_eq!(runtime.usage().wire, 0);
         assert_eq!(runtime.usage().command_bytes, 3);
-        drop(envelope);
+        envelopes.lock().unwrap().clear();
         assert_eq!(runtime.usage(), RuntimeUsage::default());
     }
 
@@ -399,14 +465,14 @@ mod tests {
 
     #[test]
     fn overflow_completes_locally_then_terminal_only_cleans_wire() {
-        let mut configured = limits(1, 1, 1);
+        let mut configured = limits(1, 1);
         configured.protocol.max_body_bytes = 8;
         let mut runtime = RequestRuntime::new(configured);
         let (route, reply) = CollectRoute::new(LinesCommand(Vec::new()));
         let request = runtime
             .admit(Bytes::from_static(b"cmd"), Box::new(route))
             .unwrap();
-        let envelope = dispatch(&mut runtime, request);
+        let envelopes = dispatch(&mut runtime, request);
         runtime.on_line("%begin 1 1 0").unwrap();
         runtime.on_line("12345678").unwrap();
         runtime.on_line("x").unwrap();
@@ -417,13 +483,88 @@ mod tests {
         assert_eq!(runtime.usage().wire, 1);
         runtime.on_line("%end 1 1 0").unwrap();
         assert_eq!(runtime.usage().wire, 0);
-        drop(envelope);
+        envelopes.lock().unwrap().clear();
         assert_eq!(runtime.usage(), RuntimeUsage::default());
     }
 
     #[test]
+    fn route_rejection_completes_once_and_terminal_only_cleans_wire() {
+        struct RejectingRoute {
+            reason: DiscardReason,
+            terminals: Arc<Mutex<Vec<TerminalRecord>>>,
+        }
+
+        impl RequestRoute for RejectingRoute {
+            fn on_body(&mut self, _: &str) -> RouteFeedback {
+                RouteFeedback::Retire(self.reason)
+            }
+
+            fn on_terminal(&mut self, terminal: TerminalRecord) {
+                self.terminals.lock().unwrap().push(terminal);
+            }
+        }
+
+        for (reason, kind) in [
+            (
+                DiscardReason::ConsumerTooSlow,
+                CompletionKind::ConsumerTooSlow,
+            ),
+            (DiscardReason::MalformedBody, CompletionKind::MalformedBody),
+        ] {
+            let terminals = Arc::new(Mutex::new(Vec::new()));
+            let mut runtime = RequestRuntime::new(limits(1, 1));
+            let request = runtime
+                .admit(
+                    Bytes::from_static(b"cmd"),
+                    Box::new(RejectingRoute {
+                        reason,
+                        terminals: Arc::clone(&terminals),
+                    }),
+                )
+                .unwrap();
+            let envelopes = dispatch(&mut runtime, request);
+
+            runtime.on_line("%begin 1 1 0").unwrap();
+            runtime.on_line("rejected").unwrap();
+            assert_eq!(terminals.lock().unwrap()[0].kind, kind);
+            assert_eq!(terminals.lock().unwrap().len(), 1);
+            assert_eq!(runtime.usage().routes, 0);
+            assert_eq!(runtime.usage().accepted, 0);
+            assert_eq!(runtime.usage().wire, 1);
+
+            runtime.on_line("ignored").unwrap();
+            runtime.on_line("%end 1 1 0").unwrap();
+            assert_eq!(terminals.lock().unwrap().len(), 1);
+            assert_eq!(runtime.usage().wire, 0);
+            envelopes.lock().unwrap().clear();
+            assert_eq!(runtime.usage(), RuntimeUsage::default());
+        }
+    }
+
+    #[test]
+    fn cancelled_wire_tombstones_do_not_starve_new_admissions() {
+        let mut runtime = RequestRuntime::new(limits(2, 2));
+        for _ in 0..2 {
+            let (route, _, _) = recording_route();
+            let request = runtime.admit(Bytes::from_static(b"x"), route).unwrap();
+            drop(dispatch(&mut runtime, request));
+            runtime.cancel(request);
+        }
+        assert_eq!(runtime.usage().wire, 2);
+        assert_eq!(runtime.usage().accepted, 0);
+
+        for _ in 0..2 {
+            let (route, _, _) = recording_route();
+            assert!(runtime.admit(Bytes::from_static(b"y"), route).is_ok());
+        }
+        assert_eq!(runtime.usage().routes, 4);
+        assert_eq!(runtime.usage().accepted, 2);
+        assert_eq!(runtime.usage().wire, 2);
+    }
+
+    #[test]
     fn waiting_cancel_retires_route_command_and_credit_immediately() {
-        let mut runtime = RequestRuntime::new(limits(1, 1, 1));
+        let mut runtime = RequestRuntime::new(limits(1, 1));
         let (route, _, terminals) = recording_route();
         let request = runtime.admit(Bytes::from_static(b"cmd"), route).unwrap();
         runtime.cancel(request);
@@ -434,7 +575,7 @@ mod tests {
 
     #[test]
     fn close_reconciles_all_owned_routes_commands_and_credits() {
-        let mut runtime = RequestRuntime::new(limits(2, 1, 2));
+        let mut runtime = RequestRuntime::new(limits(2, 1));
         for command in [b'a', b'b'] {
             let (route, _, _) = recording_route();
             runtime.admit(Bytes::from(vec![command]), route).unwrap();

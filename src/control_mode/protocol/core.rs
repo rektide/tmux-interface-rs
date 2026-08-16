@@ -3,7 +3,7 @@ use super::framing::{FramingCore, FramingError, FramingEvent, NumberDiscontinuit
 use super::ledger::CreditUsage;
 use super::ledger::{
     AdmitError, BeginError, BodyResult, BootstrapError, CancelResult, CloseResult, DeliveryState,
-    DiscardReason, DispatchError, ProtocolLimits, RequestLedger, TerminalResult,
+    DiscardReason, DispatchError, ProtocolLimits, RequestLedger, RetireResult, TerminalResult,
 };
 use crate::control_mode::request::RequestId;
 
@@ -13,6 +13,8 @@ pub(crate) enum CompletionKind {
     Error,
     Cancelled,
     ResponseTooLarge,
+    ConsumerTooSlow,
+    MalformedBody,
     Closed(CloseCause),
 }
 
@@ -55,6 +57,16 @@ pub(crate) enum ProtocolEffect<'line> {
 
 pub(crate) trait EffectVisitor {
     fn visit(&mut self, effect: ProtocolEffect<'_>);
+
+    fn take_route_retirement(&mut self) -> Option<DeliveryRetirement> {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeliveryRetirement {
+    pub(crate) request: RequestId,
+    pub(crate) reason: DiscardReason,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,7 +169,7 @@ impl ProtocolCore {
         &mut self,
         line: &str,
         visitor: &mut impl EffectVisitor,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<Option<DeliveryRetirement>, ProtocolError> {
         if self.closed {
             return Err(ProtocolError::Closed);
         }
@@ -165,6 +177,7 @@ impl ProtocolCore {
         let inspected = self.framing.inspect(line).map_err(ProtocolError::Framing)?;
         let event = inspected.event;
         let diagnostic = inspected.diagnostic;
+        let mut retirement = None;
         match event {
             FramingEvent::Begin(_) => {
                 // Ledger ownership is validated before framing commits. A begin
@@ -178,14 +191,17 @@ impl ProtocolCore {
                 }
             }
             FramingEvent::Body(body) => match self.ledger.body(body.len()) {
-                BodyResult::Deliver => visitor.visit(ProtocolEffect::RouteBody {
-                    request: self
-                        .ledger
-                        .active_id()
-                        .expect("body framing has an active ledger owner"),
-                    line: body,
-                }),
-                BodyResult::Discard(_) => {}
+                BodyResult::Deliver => {
+                    visitor.visit(ProtocolEffect::RouteBody {
+                        request: self
+                            .ledger
+                            .active_id()
+                            .expect("body framing has an active ledger owner"),
+                        line: body,
+                    });
+                    retirement = visitor.take_route_retirement();
+                }
+                BodyResult::Discard(_) | BodyResult::DiscardCompleted => {}
                 BodyResult::Overflowed(request) => {
                     visitor.visit(ProtocolEffect::Complete {
                         request,
@@ -201,7 +217,7 @@ impl ProtocolCore {
                 let completed = self.ledger.terminal();
                 self.framing.commit(inspected);
                 let TerminalResult::Complete(completed) = completed else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let completion = match completed.delivery {
                     DeliveryState::Deliver => match kind {
@@ -211,6 +227,12 @@ impl ProtocolCore {
                     DeliveryState::Discard(DiscardReason::Cancelled) => CompletionKind::Cancelled,
                     DeliveryState::Discard(DiscardReason::ResponseTooLarge) => {
                         CompletionKind::ResponseTooLarge
+                    }
+                    DeliveryState::Discard(DiscardReason::ConsumerTooSlow) => {
+                        CompletionKind::ConsumerTooSlow
+                    }
+                    DeliveryState::Discard(DiscardReason::MalformedBody) => {
+                        CompletionKind::MalformedBody
                     }
                 };
                 visitor.visit(ProtocolEffect::Complete {
@@ -230,7 +252,29 @@ impl ProtocolCore {
                 visitor.visit(ProtocolEffect::OutsideLine(outside));
             }
         }
-        Ok(())
+        Ok(retirement)
+    }
+
+    pub(crate) fn retire_delivery(
+        &mut self,
+        retirement: DeliveryRetirement,
+        visitor: &mut impl EffectVisitor,
+    ) {
+        if self
+            .ledger
+            .retire_delivery(retirement.request, retirement.reason)
+            != RetireResult::Retired
+        {
+            return;
+        }
+        visitor.visit(ProtocolEffect::Complete {
+            request: retirement.request,
+            terminal: TerminalRecord {
+                command_number: None,
+                kind: completion_for_discard(retirement.reason),
+            },
+        });
+        visitor.visit(ProtocolEffect::RetireLocal(retirement.request));
     }
 
     pub(crate) fn close(&mut self, cause: CloseCause, visitor: &mut impl EffectVisitor) {
@@ -258,6 +302,15 @@ impl ProtocolCore {
     #[cfg(test)]
     pub(crate) fn credit_usage(&self) -> CreditUsage {
         self.ledger.credit_usage()
+    }
+}
+
+fn completion_for_discard(reason: DiscardReason) -> CompletionKind {
+    match reason {
+        DiscardReason::Cancelled => CompletionKind::Cancelled,
+        DiscardReason::ResponseTooLarge => CompletionKind::ResponseTooLarge,
+        DiscardReason::ConsumerTooSlow => CompletionKind::ConsumerTooSlow,
+        DiscardReason::MalformedBody => CompletionKind::MalformedBody,
     }
 }
 

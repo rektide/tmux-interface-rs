@@ -11,5 +11,6 @@ pub(crate) use registry::{RegistryError, RequestRegistry};
 pub(crate) use route::{CollectReply, CollectRoute, RequestRoute, RouteFeedback};
 #[allow(unused_imports)]
 pub(crate) use runtime::{
-    AdmitRequestError, DispatchRequestError, DispatchTransfer, RequestRuntime, RequestRuntimeLimits,
+    AdmitRequestError, DispatchRequestError, OutboundReservation, RequestRuntime,
+    RequestRuntimeLimits,
 };

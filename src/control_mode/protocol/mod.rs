@@ -3,7 +3,7 @@ mod framing;
 mod ledger;
 
 pub(crate) use core::{
-    CloseCause, CommitDispatchError, CompletionKind, EffectVisitor, ProtocolCore, ProtocolEffect,
-    ProtocolError, SubmitError, TerminalRecord,
+    CloseCause, CommitDispatchError, CompletionKind, DeliveryRetirement, EffectVisitor,
+    ProtocolCore, ProtocolEffect, ProtocolError, SubmitError, TerminalRecord,
 };
-pub(crate) use ledger::ProtocolLimits;
+pub(crate) use ledger::{DiscardReason, ProtocolLimits};

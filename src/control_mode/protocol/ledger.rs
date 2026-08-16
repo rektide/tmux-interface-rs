@@ -11,9 +11,11 @@ pub(crate) struct ProtocolLimits {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DiscardReason {
+pub(crate) enum DiscardReason {
     Cancelled,
     ResponseTooLarge,
+    ConsumerTooSlow,
+    MalformedBody,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,7 +94,7 @@ enum LocalState {
         delivery: DeliveryState,
         body_bytes: usize,
     },
-    Retired,
+    DiscardCompleted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +140,14 @@ pub(super) enum BodyResult {
     Deliver,
     Discard(DiscardReason),
     Overflowed(RequestId),
+    DiscardCompleted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RetireResult {
+    Retired,
+    NotActive,
+    AlreadyRetired,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,14 +287,14 @@ impl RequestLedger {
             body_bytes,
         } = &mut request.local
         else {
-            return BodyResult::Discard(DiscardReason::ResponseTooLarge);
+            return BodyResult::DiscardCompleted;
         };
         if let DeliveryState::Discard(reason) = *delivery {
             return BodyResult::Discard(reason);
         }
         let new_size = body_bytes.checked_add(bytes);
         if !matches!(new_size, Some(size) if size <= max_body_bytes) {
-            request.local = LocalState::Retired;
+            request.local = LocalState::DiscardCompleted;
             Self::release_accepted(request, &mut self.accepted);
             return BodyResult::Overflowed(request.id);
         }
@@ -304,8 +314,27 @@ impl RequestLedger {
                 id: request.id,
                 delivery,
             }),
-            LocalState::Retired => TerminalResult::Drained,
+            LocalState::DiscardCompleted => TerminalResult::Drained,
         }
+    }
+
+    pub(super) fn retire_delivery(
+        &mut self,
+        id: RequestId,
+        _reason: DiscardReason,
+    ) -> RetireResult {
+        let Some(request) = self.active.as_mut() else {
+            return RetireResult::NotActive;
+        };
+        if request.id != id {
+            return RetireResult::NotActive;
+        }
+        if request.local == LocalState::DiscardCompleted {
+            return RetireResult::AlreadyRetired;
+        }
+        request.local = LocalState::DiscardCompleted;
+        Self::release_accepted(request, &mut self.accepted);
+        RetireResult::Retired
     }
 
     pub(super) fn cancel(&mut self, id: RequestId) -> CancelResult {
@@ -349,7 +378,7 @@ impl RequestLedger {
                 id: request.id,
                 delivery,
             }),
-            LocalState::Retired => CloseResult::Drained,
+            LocalState::DiscardCompleted => CloseResult::Drained,
         })
     }
 
@@ -404,10 +433,10 @@ impl RequestLedger {
                 ..
             } => CancelResult::AlreadyCancelled,
             LocalState::Live {
-                delivery: DeliveryState::Discard(DiscardReason::ResponseTooLarge),
+                delivery: DeliveryState::Discard(_),
                 ..
             }
-            | LocalState::Retired => CancelResult::AlreadyRetired,
+            | LocalState::DiscardCompleted => CancelResult::AlreadyRetired,
         }
     }
 }
@@ -589,10 +618,7 @@ mod tests {
         ledger.begin().unwrap();
         assert_eq!(ledger.body(3), BodyResult::Deliver);
         assert_eq!(ledger.body(3), BodyResult::Overflowed(RequestId::new(1)));
-        assert_eq!(
-            ledger.body(1),
-            BodyResult::Discard(DiscardReason::ResponseTooLarge)
-        );
+        assert_eq!(ledger.body(1), BodyResult::DiscardCompleted);
         assert_eq!(
             ledger.credit_usage(),
             CreditUsage {
@@ -612,6 +638,38 @@ mod tests {
                 wire: 0
             }
         );
+    }
+
+    #[test]
+    fn route_retirement_releases_accepted_and_drains_wire_at_terminal() {
+        for reason in [DiscardReason::ConsumerTooSlow, DiscardReason::MalformedBody] {
+            let mut ledger = RequestLedger::new(limits(1, 1, 100));
+            let request = RequestId::new(1);
+            ledger.admit(request).unwrap();
+            ledger.commit_dispatch(request).unwrap();
+            ledger.begin().unwrap();
+
+            assert_eq!(
+                ledger.retire_delivery(request, reason),
+                RetireResult::Retired
+            );
+            assert_eq!(ledger.body(1), BodyResult::DiscardCompleted);
+            assert_eq!(
+                ledger.credit_usage(),
+                CreditUsage {
+                    accepted: 0,
+                    wire: 1
+                }
+            );
+            assert_eq!(ledger.terminal(), TerminalResult::Drained);
+            assert_eq!(
+                ledger.credit_usage(),
+                CreditUsage {
+                    accepted: 0,
+                    wire: 0
+                }
+            );
+        }
     }
 
     #[test]
