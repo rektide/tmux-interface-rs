@@ -72,29 +72,57 @@ impl RequestControl {
 }
 
 pub(crate) struct DriverWaker {
-    waker: Mutex<Option<Waker>>,
+    state: Mutex<DriverWakeState>,
+}
+
+struct DriverWakeState {
+    waker: Option<Waker>,
+    pending: bool,
 }
 
 impl DriverWaker {
     pub(crate) fn new() -> Self {
         Self {
-            waker: Mutex::new(None),
+            state: Mutex::new(DriverWakeState {
+                waker: None,
+                pending: false,
+            }),
         }
     }
 
     pub(crate) fn replace(&self, waker: Waker) {
-        *self.waker.lock().expect("driver waker lock poisoned") = Some(waker);
+        let wake = {
+            let mut state = self.state.lock().expect("driver waker lock poisoned");
+            state.waker = Some(waker);
+            state.pending.then(|| {
+                state
+                    .waker
+                    .as_ref()
+                    .expect("driver waker was just installed")
+                    .clone()
+            })
+        };
+        if let Some(waker) = wake {
+            waker.wake();
+        }
     }
 
     pub(crate) fn wake(&self) {
-        let waker = self
-            .waker
-            .lock()
-            .expect("driver waker lock poisoned")
-            .clone();
+        let waker = {
+            let mut state = self.state.lock().expect("driver waker lock poisoned");
+            state.pending = true;
+            state.waker.clone()
+        };
         if let Some(waker) = waker {
             waker.wake();
         }
+    }
+
+    pub(crate) fn clear_pending(&self) {
+        self.state
+            .lock()
+            .expect("driver waker lock poisoned")
+            .pending = false;
     }
 }
 
@@ -206,6 +234,33 @@ mod tests {
         assert_eq!(control.lifecycle(), RequestLifecycle::Requested);
         assert!(scan_needed.load(Ordering::Acquire));
         assert_eq!(wake.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn wake_before_register_is_delivered_when_waker_is_installed() {
+        let driver = DriverWaker::new();
+        let wake = Arc::new(CountWake(AtomicUsize::new(0)));
+
+        driver.wake();
+        driver.replace(Waker::from(Arc::clone(&wake)));
+
+        assert_eq!(wake.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pending_replacement_wakes_stale_and_latest_wakers() {
+        let driver = DriverWaker::new();
+        let stale = Arc::new(CountWake(AtomicUsize::new(0)));
+        let latest = Arc::new(CountWake(AtomicUsize::new(0)));
+
+        driver.wake();
+        driver.replace(Waker::from(Arc::clone(&stale)));
+        driver.replace(Waker::from(Arc::clone(&latest)));
+        driver.clear_pending();
+        driver.wake();
+
+        assert_eq!(stale.0.load(Ordering::SeqCst), 1);
+        assert_eq!(latest.0.load(Ordering::SeqCst), 2);
     }
 
     #[test]
