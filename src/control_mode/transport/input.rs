@@ -78,7 +78,7 @@ impl ChunkBudget {
     }
 
     #[cfg(test)]
-    fn used(&self) -> usize {
+    pub(crate) fn used(&self) -> usize {
         self.state.lock().unwrap().used
     }
 }
@@ -155,6 +155,11 @@ impl TrackedLine {
     #[cfg(test)]
     fn allocation_capacity(&self) -> usize {
         self.chunk._lease.capacity
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocation_retainers(&self) -> usize {
+        Arc::strong_count(&self.chunk)
     }
 }
 
@@ -257,6 +262,29 @@ impl LineDecoder {
 
     pub(crate) fn budget(&self) -> Arc<ChunkBudget> {
         Arc::clone(&self.budget)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_line(text: &str) -> (TrackedLine, Arc<ChunkBudget>) {
+        let capacity = text.len().saturating_add(1).max(2);
+        let mut decoder = Self::new(ReaderLimits {
+            initial_capacity: capacity,
+            read_chunk_capacity: capacity,
+            max_line_bytes: text.len().max(1),
+            max_retained_bytes: capacity,
+            max_buffered_bytes: capacity,
+        })
+        .expect("test line limits are valid");
+        let budget = decoder.budget();
+        let mut output = Vec::new();
+        let mut terminated = Vec::with_capacity(capacity);
+        terminated.extend_from_slice(text.as_bytes());
+        terminated.push(b'\n');
+        decoder
+            .push(&terminated, &mut output)
+            .expect("test line is valid UTF-8 input");
+        assert_eq!(output.len(), 1);
+        (output.pop().unwrap(), budget)
     }
 
     pub(crate) fn push(

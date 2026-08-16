@@ -55,6 +55,10 @@ impl<Tag> PermitPool<Tag> {
     fn used(&self) -> usize {
         self.used
     }
+
+    fn has_capacity(&self) -> bool {
+        self.used < self.limit
+    }
 }
 
 #[derive(Debug)]
@@ -257,6 +261,13 @@ impl RequestLedger {
             },
         });
         Ok(())
+    }
+
+    pub(super) fn dispatch_candidate(&self) -> Option<RequestId> {
+        self.wire
+            .has_capacity()
+            .then(|| self.waiting.front().map(|request| request.id))
+            .flatten()
     }
 
     pub(super) fn begin(&mut self) -> Result<RequestId, BeginError> {

@@ -109,12 +109,17 @@ mod tests {
     use super::*;
     use crate::control_mode::protocol::TerminalRecord;
     use crate::control_mode::request::RouteFeedback;
+    use crate::control_mode::transport::input::{LineDecoder, TrackedLine};
+
+    fn tracked(text: &str) -> TrackedLine {
+        LineDecoder::test_line(text).0
+    }
 
     struct RecordingRoute(Arc<Mutex<Vec<String>>>);
 
     impl RequestRoute for RecordingRoute {
-        fn on_body(&mut self, line: &str) -> RouteFeedback {
-            self.0.lock().unwrap().push(line.to_string());
+        fn on_body(&mut self, line: TrackedLine) -> RouteFeedback {
+            self.0.lock().unwrap().push(line.as_str().to_string());
             RouteFeedback::Accepted
         }
 
@@ -154,7 +159,7 @@ mod tests {
         assert_eq!(first.slot(), second.slot());
         assert_ne!(first.generation(), second.generation());
         assert!(registry.get_mut(first).is_none());
-        registry.get_mut(second).unwrap().on_body("second");
+        registry.get_mut(second).unwrap().on_body(tracked("second"));
         assert!(first_lines.lock().unwrap().is_empty());
         assert_eq!(&*second_lines.lock().unwrap(), &["second"]);
     }
@@ -163,7 +168,7 @@ mod tests {
     fn heterogeneous_route_types_share_registry() {
         struct CountRoute(usize);
         impl RequestRoute for CountRoute {
-            fn on_body(&mut self, _: &str) -> RouteFeedback {
+            fn on_body(&mut self, _: TrackedLine) -> RouteFeedback {
                 self.0 += 1;
                 RouteFeedback::Accepted
             }
@@ -176,8 +181,8 @@ mod tests {
             .insert(Box::new(RecordingRoute(Arc::clone(&strings))), control())
             .unwrap();
         let count_id = registry.insert(Box::new(CountRoute(0)), control()).unwrap();
-        registry.get_mut(string_id).unwrap().on_body("row");
-        registry.get_mut(count_id).unwrap().on_body("row");
+        registry.get_mut(string_id).unwrap().on_body(tracked("row"));
+        registry.get_mut(count_id).unwrap().on_body(tracked("row"));
         assert_eq!(registry.len(), 2);
         assert_eq!(&*strings.lock().unwrap(), &["row"]);
     }

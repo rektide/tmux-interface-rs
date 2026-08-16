@@ -142,6 +142,12 @@ impl ProtocolCore {
         Ok(())
     }
 
+    pub(crate) fn dispatch_candidate(&self) -> Option<RequestId> {
+        (!self.closed)
+            .then(|| self.ledger.dispatch_candidate())
+            .flatten()
+    }
+
     pub(crate) fn cancel(&mut self, id: RequestId, visitor: &mut impl EffectVisitor) {
         if self.closed {
             return;

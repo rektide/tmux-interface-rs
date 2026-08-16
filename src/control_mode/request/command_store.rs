@@ -145,6 +145,14 @@ impl CommandStore {
             .ok_or(CommandStoreError::MissingEnvelope)
     }
 
+    pub(crate) fn command_wire(&self, request: RequestId) -> Result<&Bytes, CommandStoreError> {
+        self.validate_current(request)?;
+        self.entries
+            .get(&request)
+            .map(CommandEnvelope::wire)
+            .ok_or(CommandStoreError::MissingEnvelope)
+    }
+
     fn validate_current(&self, request: RequestId) -> Result<(), CommandStoreError> {
         match self.generations.get(&request.slot()) {
             Some(generation) if *generation == request.generation() => Ok(()),

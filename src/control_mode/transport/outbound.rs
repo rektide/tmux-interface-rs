@@ -423,6 +423,7 @@ mod tests {
         CommandStore, OutboundReservation, RequestRoute, RequestRuntime, RequestRuntimeLimits,
         RouteFeedback,
     };
+    use crate::control_mode::transport::input::TrackedLine;
 
     fn limits(items: usize, bytes: usize) -> OutboundLimits {
         OutboundLimits {
@@ -445,7 +446,7 @@ mod tests {
     struct IgnoreRoute;
 
     impl RequestRoute for IgnoreRoute {
-        fn on_body(&mut self, _: &str) -> RouteFeedback {
+        fn on_body(&mut self, _: TrackedLine) -> RouteFeedback {
             RouteFeedback::Accepted
         }
 

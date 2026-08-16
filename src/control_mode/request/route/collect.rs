@@ -3,6 +3,7 @@ use crate::control_mode::protocol::{CompletionKind, TerminalRecord};
 use crate::control_mode::request::{
     CompletionReceipt, MailboxLimits, PushError, RequestProducer, SyncReceiver,
 };
+use crate::control_mode::transport::input::TrackedLine;
 use crate::Error;
 
 use super::{RequestRoute, RouteFeedback};
@@ -68,9 +69,9 @@ where
     C: Command + Send,
     C::Reply: Send,
 {
-    fn on_body(&mut self, line: &str) -> RouteFeedback {
+    fn on_body(&mut self, line: TrackedLine) -> RouteFeedback {
         if let Some(command) = self.command.as_mut() {
-            command.push_body_line(line);
+            command.push_body_line(line.as_str());
         }
         RouteFeedback::Accepted
     }
@@ -118,6 +119,11 @@ mod tests {
 
     use super::*;
     use crate::control_mode::protocol::CloseCause;
+    use crate::control_mode::transport::input::LineDecoder;
+
+    fn tracked(text: &str) -> TrackedLine {
+        LineDecoder::test_line(text).0
+    }
 
     struct CountingCommand {
         lines: Vec<String>,
@@ -152,8 +158,8 @@ mod tests {
     fn end_finishes_once_and_returns_typed_reply() {
         let finishes = Arc::new(AtomicUsize::new(0));
         let (mut route, reply) = CollectRoute::new(command(&finishes));
-        route.on_body("one");
-        route.on_body("two");
+        route.on_body(tracked("one"));
+        route.on_body(tracked("two"));
         let terminal = TerminalRecord {
             command_number: Some(3),
             kind: CompletionKind::End,
@@ -179,7 +185,7 @@ mod tests {
         ] {
             let finishes = Arc::new(AtomicUsize::new(0));
             let (mut route, reply) = CollectRoute::new(command(&finishes));
-            route.on_body("ignored");
+            route.on_body(tracked("ignored"));
             route.on_terminal(TerminalRecord {
                 command_number: Some(4),
                 kind,
