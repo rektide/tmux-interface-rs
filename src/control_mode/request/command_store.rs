@@ -36,6 +36,10 @@ impl CommandEnvelope {
     pub(crate) fn wire(&self) -> &Bytes {
         &self.wire
     }
+
+    pub(crate) fn wire_len(&self) -> usize {
+        self.wire.len()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +135,14 @@ impl CommandStore {
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub(crate) fn command_bytes(&self, request: RequestId) -> Result<usize, CommandStoreError> {
+        self.validate_current(request)?;
+        self.entries
+            .get(&request)
+            .map(CommandEnvelope::wire_len)
+            .ok_or(CommandStoreError::MissingEnvelope)
     }
 
     fn validate_current(&self, request: RequestId) -> Result<(), CommandStoreError> {

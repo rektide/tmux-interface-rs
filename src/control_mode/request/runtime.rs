@@ -187,6 +187,10 @@ impl RequestRuntime {
         Ok(())
     }
 
+    pub(crate) fn command_bytes(&self, request: RequestId) -> Result<usize, CommandStoreError> {
+        self.commands.command_bytes(request)
+    }
+
     pub(crate) fn on_line(&mut self, line: &str) -> Result<(), ProtocolError> {
         self.reconcile_cancellations();
         let result = {
