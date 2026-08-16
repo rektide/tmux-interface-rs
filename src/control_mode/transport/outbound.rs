@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::io::{self, Write};
+use std::io::{self, IoSlice, Write};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::Waker;
 
@@ -259,6 +259,8 @@ enum Pop {
     Closed,
 }
 
+const DEFAULT_WRITE_BATCH: usize = 64;
+
 impl OutboundConsumer {
     fn try_pop(&self) -> Pop {
         let mut state = self.shared.state.lock().unwrap();
@@ -284,6 +286,21 @@ impl OutboundConsumer {
             }
             state = self.shared.ready.wait(state).unwrap();
         }
+    }
+
+    fn drain_into(&self, batch: &mut VecDeque<QueuedCommand>, limit: usize, block: bool) -> bool {
+        let mut state = self.shared.state.lock().unwrap();
+        while block && state.queue.is_empty() && !state.closed {
+            state = self.shared.ready.wait(state).unwrap();
+        }
+        while batch.len() < limit {
+            let Some(entry) = state.queue.pop_front() else {
+                break;
+            };
+            state.usage.queued -= 1;
+            batch.push_back(entry);
+        }
+        state.closed && batch.is_empty()
     }
 
     pub(crate) fn register_waker(&self, waker: Waker) {
@@ -419,10 +436,21 @@ pub(crate) enum PumpResult {
     Fatal,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PumpBatchResult {
+    Idle,
+    Closed,
+    Wrote(usize),
+    Fatal,
+}
+
 pub(crate) struct OutboundWriter<W: Write> {
     output: W,
     consumer: Option<OutboundConsumer>,
     feedback: Arc<WriterFeedback>,
+    batch: VecDeque<QueuedCommand>,
+    batch_limit: usize,
+    consumer_closed: bool,
 }
 
 impl<W: Write> OutboundWriter<W> {
@@ -432,27 +460,45 @@ impl<W: Write> OutboundWriter<W> {
             output,
             consumer: Some(consumer),
             feedback,
+            batch: VecDeque::with_capacity(DEFAULT_WRITE_BATCH),
+            batch_limit: DEFAULT_WRITE_BATCH,
+            consumer_closed: false,
         }
     }
 
+    pub(crate) fn with_batch_limit(mut self, batch_limit: usize) -> Self {
+        assert!((1..=DEFAULT_WRITE_BATCH).contains(&batch_limit));
+        self.batch_limit = batch_limit;
+        self
+    }
+
     pub(crate) fn pump_once(&mut self) -> PumpResult {
-        let popped = match &self.consumer {
-            Some(consumer) => consumer.try_pop(),
-            None => return PumpResult::Closed,
-        };
-        self.handle_pop(popped)
+        let old_limit = self.batch_limit;
+        self.batch_limit = 1;
+        let mut request = None;
+        let result = self.pump_batch(|id| request = Some(id));
+        self.batch_limit = old_limit;
+        match result {
+            PumpBatchResult::Idle => PumpResult::Idle,
+            PumpBatchResult::Closed => PumpResult::Closed,
+            PumpBatchResult::Wrote(1) => PumpResult::Wrote(request.unwrap()),
+            PumpBatchResult::Wrote(_) => unreachable!("single pump writes at most one command"),
+            PumpBatchResult::Fatal => PumpResult::Fatal,
+        }
+    }
+
+    pub(crate) fn pump_batch(&mut self, mut completed: impl FnMut(RequestId)) -> PumpBatchResult {
+        self.fill_batch(false);
+        self.write_batch(&mut completed)
     }
 
     pub(crate) fn run(mut self, mut completed: impl FnMut(RequestId)) {
         loop {
-            let popped = match &self.consumer {
-                Some(consumer) => consumer.blocking_pop(),
-                None => return,
-            };
-            match self.handle_pop(popped) {
-                PumpResult::Wrote(request) => completed(request),
-                PumpResult::Idle => unreachable!("blocking pop cannot be idle"),
-                PumpResult::Closed | PumpResult::Fatal => return,
+            self.fill_batch(true);
+            match self.write_batch(&mut completed) {
+                PumpBatchResult::Wrote(_) => {}
+                PumpBatchResult::Idle => unreachable!("blocking batch drain cannot be idle"),
+                PumpBatchResult::Closed | PumpBatchResult::Fatal => return,
             }
         }
     }
@@ -461,27 +507,77 @@ impl<W: Write> OutboundWriter<W> {
         self.output
     }
 
-    fn handle_pop(&mut self, popped: Pop) -> PumpResult {
-        match popped {
-            Pop::Empty => PumpResult::Idle,
-            Pop::Closed => PumpResult::Closed,
-            Pop::Entry(entry) => {
-                let request = entry.envelope.request();
-                let result = self
-                    .output
-                    .write_all(entry.envelope.wire())
-                    .and_then(|()| self.output.flush());
-                drop(entry);
-                match result {
-                    Ok(()) => PumpResult::Wrote(request),
-                    Err(error) => {
-                        self.feedback.report_fatal(error);
-                        self.consumer.take();
-                        PumpResult::Fatal
+    fn fill_batch(&mut self, block: bool) {
+        if let Some(consumer) = &self.consumer {
+            self.consumer_closed = consumer.drain_into(&mut self.batch, self.batch_limit, block);
+        }
+    }
+
+    fn write_batch(&mut self, completed: &mut impl FnMut(RequestId)) -> PumpBatchResult {
+        if self.batch.is_empty() {
+            return if self.consumer_closed || self.consumer.is_none() {
+                PumpBatchResult::Closed
+            } else {
+                PumpBatchResult::Idle
+            };
+        }
+
+        let count = self.batch.len();
+        let mut command = 0;
+        let mut offset = 0;
+        while command < count {
+            let mut slices = [IoSlice::new(&[]); DEFAULT_WRITE_BATCH];
+            let mut slice_count = 0;
+            for (index, entry) in self.batch.iter().enumerate().skip(command) {
+                let wire = entry.envelope.wire();
+                let start = if index == command { offset } else { 0 };
+                slices[slice_count] = IoSlice::new(&wire[start..]);
+                slice_count += 1;
+            }
+            let written = loop {
+                match self.output.write_vectored(&slices[..slice_count]) {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(0) => {
+                        break Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "failed to write outbound command batch",
+                        ))
                     }
+                    Ok(written) => break Ok(written),
+                    Err(error) => break Err(error),
+                }
+            };
+            let mut remaining = match written {
+                Ok(written) => written,
+                Err(error) => return self.fail_batch(error),
+            };
+            while remaining > 0 {
+                let available = self.batch[command].envelope.wire_len() - offset;
+                if remaining < available {
+                    offset += remaining;
+                    remaining = 0;
+                } else {
+                    remaining -= available;
+                    command += 1;
+                    offset = 0;
                 }
             }
         }
+
+        if let Err(error) = self.output.flush() {
+            return self.fail_batch(error);
+        }
+        for entry in self.batch.drain(..) {
+            completed(entry.envelope.request());
+        }
+        PumpBatchResult::Wrote(count)
+    }
+
+    fn fail_batch(&mut self, error: io::Error) -> PumpBatchResult {
+        self.feedback.report_fatal(error);
+        self.batch.clear();
+        self.consumer.take();
+        PumpBatchResult::Fatal
     }
 }
 
@@ -619,6 +715,157 @@ mod tests {
             self.flushes += 1;
             Ok(())
         }
+    }
+
+    #[derive(Default)]
+    struct VectoredWriter {
+        bytes: Vec<u8>,
+        calls: Vec<Vec<usize>>,
+        writes: VecDeque<io::Result<usize>>,
+        flush_error: bool,
+        flushes: usize,
+    }
+
+    impl Write for VectoredWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            panic!("batch tests must exercise write_vectored")
+        }
+
+        fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> io::Result<usize> {
+            self.calls
+                .push(buffers.iter().map(|buffer| buffer.len()).collect());
+            let offered = buffers.iter().map(|buffer| buffer.len()).sum::<usize>();
+            let written = match self.writes.pop_front() {
+                Some(result) => result?,
+                None => offered,
+            };
+            let mut remaining = written.min(offered);
+            for buffer in buffers {
+                let take = remaining.min(buffer.len());
+                self.bytes.extend_from_slice(&buffer[..take]);
+                remaining -= take;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            if self.flush_error {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "flush failed"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn eight_commands_are_one_observed_vectored_batch() {
+        let (producer, consumer, _feedback) = outbound_queue(limits(8, 8));
+        let mut store = CommandStore::new(8);
+        let expected: Vec<_> = (0..8)
+            .map(|slot| {
+                let request = RequestId::from_parts(slot as u32, 1);
+                publish(&producer, &mut store, request, b"x");
+                request
+            })
+            .collect();
+        let mut writer = OutboundWriter::new(VectoredWriter::default(), consumer);
+        let mut completed = Vec::new();
+
+        assert_eq!(
+            writer.pump_batch(|request| completed.push(request)),
+            PumpBatchResult::Wrote(8)
+        );
+        assert_eq!(completed, expected);
+        let output = writer.into_inner();
+        assert_eq!(output.calls, vec![vec![1; 8]]);
+        assert_eq!(output.flushes, 1);
+        assert_eq!(output.bytes, b"xxxxxxxx");
+        assert_eq!(producer.usage(), OutboundUsage::default());
+    }
+
+    #[test]
+    fn partial_vectored_write_through_second_slice_resumes_exactly() {
+        let (producer, consumer, _feedback) = outbound_queue(limits(3, 9));
+        let mut store = CommandStore::new(9);
+        let requests: Vec<_> = [b"aaa" as &'static [u8], b"bbb", b"ccc"]
+            .iter()
+            .enumerate()
+            .map(|(slot, wire)| {
+                let request = RequestId::from_parts(slot as u32, 1);
+                publish(&producer, &mut store, request, wire);
+                request
+            })
+            .collect();
+        let mut output = VectoredWriter::default();
+        output.writes.push_back(Ok(5));
+        let mut writer = OutboundWriter::new(output, consumer);
+        let mut completed = Vec::new();
+
+        assert_eq!(
+            writer.pump_batch(|request| completed.push(request)),
+            PumpBatchResult::Wrote(3)
+        );
+        let output = writer.into_inner();
+        assert_eq!(output.calls, vec![vec![3, 3, 3], vec![1, 3]]);
+        assert_eq!(output.bytes, b"aaabbbccc");
+        assert_eq!(completed, requests);
+    }
+
+    #[test]
+    fn vectored_interrupted_retries_and_flush_failure_completes_nothing() {
+        let (producer, consumer, feedback) = outbound_queue(limits(2, 2));
+        let mut store = CommandStore::new(2);
+        publish(&producer, &mut store, RequestId::from_parts(0, 1), b"a");
+        publish(&producer, &mut store, RequestId::from_parts(1, 1), b"b");
+        let mut output = VectoredWriter {
+            flush_error: true,
+            ..VectoredWriter::default()
+        };
+        output
+            .writes
+            .push_back(Err(io::Error::new(io::ErrorKind::Interrupted, "retry")));
+        let mut writer = OutboundWriter::new(output, consumer);
+        let mut completed = Vec::new();
+
+        assert_eq!(
+            writer.pump_batch(|request| completed.push(request)),
+            PumpBatchResult::Fatal
+        );
+        assert!(completed.is_empty());
+        assert_eq!(writer.output.calls.len(), 2);
+        assert_eq!(
+            feedback.take_fatal().unwrap().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(producer.usage(), OutboundUsage::default());
+        assert_eq!(store.used_bytes(), 0);
+    }
+
+    #[test]
+    fn observed_vectored_write_zero_is_fatal_and_releases_batch() {
+        let (producer, consumer, feedback) = outbound_queue(limits(2, 2));
+        let mut store = CommandStore::new(2);
+        publish(&producer, &mut store, RequestId::from_parts(0, 1), b"a");
+        publish(&producer, &mut store, RequestId::from_parts(1, 1), b"b");
+        let mut output = VectoredWriter::default();
+        output.writes.push_back(Ok(0));
+        let mut writer = OutboundWriter::new(output, consumer);
+
+        assert_eq!(
+            writer.pump_batch(|_| panic!("must not complete")),
+            PumpBatchResult::Fatal
+        );
+        assert_eq!(writer.output.calls, vec![vec![1, 1]]);
+        assert_eq!(
+            feedback.take_fatal().unwrap().kind(),
+            io::ErrorKind::WriteZero
+        );
+        assert_eq!(producer.usage(), OutboundUsage::default());
+        assert_eq!(store.used_bytes(), 0);
     }
 
     #[test]
