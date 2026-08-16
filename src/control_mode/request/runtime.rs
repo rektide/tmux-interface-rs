@@ -728,7 +728,7 @@ mod tests {
             .unwrap();
         let envelopes = dispatch(&mut runtime, request.id());
         runtime.on_line("%begin 1 1 0").unwrap();
-        runtime.on_line("12345678").unwrap();
+        runtime.on_line("1234567").unwrap();
         runtime.on_line("x").unwrap();
 
         assert!(matches!(reply.take(), Some(Err(Error::Tmux(_)))));
@@ -793,6 +793,41 @@ mod tests {
             envelopes.lock().unwrap().clear();
             assert_eq!(runtime.usage(), RuntimeUsage::default());
         }
+    }
+
+    #[test]
+    fn repeated_empty_lines_overflow_and_retire_route_once() {
+        let mut configured = limits(1, 1);
+        configured.protocol.max_body_bytes = 2;
+        let mut runtime = RequestRuntime::new(configured);
+        let (route, lines, terminals) = recording_route();
+        let request = runtime.admit(Bytes::from_static(b"cmd"), route).unwrap();
+        let envelopes = dispatch(&mut runtime, request.id());
+
+        runtime.on_line("%begin 1 1 0").unwrap();
+        runtime.on_line("").unwrap();
+        runtime.on_line("").unwrap();
+        assert_eq!(&*lines.lock().unwrap(), &["", ""]);
+
+        runtime.on_line("").unwrap();
+        assert_eq!(&*lines.lock().unwrap(), &["", ""]);
+        assert_eq!(
+            &*terminals.lock().unwrap(),
+            &[TerminalRecord {
+                command_number: None,
+                kind: CompletionKind::ResponseTooLarge,
+            }]
+        );
+        assert_eq!(runtime.usage().routes, 0);
+        assert_eq!(runtime.usage().accepted, 0);
+        assert_eq!(runtime.usage().wire, 1);
+
+        runtime.on_line("").unwrap();
+        runtime.on_line("%end 1 1 0").unwrap();
+        assert_eq!(terminals.lock().unwrap().len(), 1);
+        assert_eq!(runtime.usage().wire, 0);
+        envelopes.lock().unwrap().clear();
+        assert_eq!(runtime.usage(), RuntimeUsage::default());
     }
 
     #[test]

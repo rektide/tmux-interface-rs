@@ -276,7 +276,7 @@ impl RequestLedger {
         self.active.as_ref().map(|request| request.id)
     }
 
-    pub(super) fn body(&mut self, bytes: usize) -> BodyResult {
+    pub(super) fn body(&mut self, visible_bytes: usize) -> BodyResult {
         let max_body_bytes = self.limits.max_body_bytes;
         let request = self
             .active
@@ -292,7 +292,11 @@ impl RequestLedger {
         if let DeliveryState::Discard(reason) = *delivery {
             return BodyResult::Discard(reason);
         }
-        let new_size = body_bytes.checked_add(bytes);
+        // Framing strips the newline before this call, but the body budget
+        // includes that delimiter for every complete line.
+        let new_size = visible_bytes
+            .checked_add(1)
+            .and_then(|line_bytes| body_bytes.checked_add(line_bytes));
         if !matches!(new_size, Some(size) if size <= max_body_bytes) {
             request.local = LocalState::DiscardCompleted;
             Self::release_accepted(request, &mut self.accepted);

@@ -739,7 +739,7 @@ mod tests {
         let mut effects = Recorder::default();
         dispatch(&mut core, 1, &mut effects);
         core.push_line("%begin 1 1 0", &mut effects).unwrap();
-        core.push_line("12345678", &mut effects).unwrap();
+        core.push_line("1234567", &mut effects).unwrap();
 
         let before_overflow = effects.0.len();
         core.push_line("x", &mut effects).unwrap();
