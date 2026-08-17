@@ -28,6 +28,7 @@ pub(crate) struct SyncTransportLimits {
     pub(crate) driver: SessionDriverLimits,
     pub(crate) reader_events: usize,
     pub(crate) api_ingress: usize,
+    pub(crate) api_ingress_bytes: usize,
     pub(crate) reader_events_per_turn: usize,
     pub(crate) api_requests_per_turn: usize,
     pub(crate) write_batch: usize,
@@ -60,6 +61,7 @@ pub(crate) enum SyncTransportError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SyncAdmitError {
     Full,
+    ByteFull,
     Closed,
     Driver(DriverError),
 }
@@ -248,12 +250,63 @@ struct ApiRequest {
     wire: Bytes,
     route: Box<dyn RequestRoute>,
     response: SyncSender<Result<SubmittedRequest, DriverError>>,
+    _permit: ApiIngressPermit,
+}
+
+struct ApiIngressBudget {
+    max_bytes: usize,
+    used_bytes: Mutex<usize>,
+}
+
+impl ApiIngressBudget {
+    fn new(max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_bytes,
+            used_bytes: Mutex::new(0),
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, bytes: usize) -> Result<ApiIngressPermit, SyncAdmitError> {
+        let mut used_bytes = self.used_bytes.lock().unwrap();
+        let next = used_bytes
+            .checked_add(bytes)
+            .ok_or(SyncAdmitError::ByteFull)?;
+        if next > self.max_bytes {
+            return Err(SyncAdmitError::ByteFull);
+        }
+        *used_bytes = next;
+        Ok(ApiIngressPermit {
+            budget: Arc::clone(self),
+            bytes,
+        })
+    }
+
+    #[cfg(test)]
+    fn usage(&self) -> usize {
+        *self.used_bytes.lock().unwrap()
+    }
+}
+
+struct ApiIngressPermit {
+    budget: Arc<ApiIngressBudget>,
+    bytes: usize,
+}
+
+impl Drop for ApiIngressPermit {
+    fn drop(&mut self) {
+        let mut used_bytes = self.budget.used_bytes.lock().unwrap();
+        *used_bytes = used_bytes
+            .checked_sub(self.bytes)
+            .expect("API ingress permit usage underflow");
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct SyncIngress {
     sender: SyncSender<ApiRequest>,
     wake: Arc<ThreadWake>,
+    budget: Arc<ApiIngressBudget>,
+    max_command_bytes: usize,
 }
 
 impl SyncIngress {
@@ -262,22 +315,44 @@ impl SyncIngress {
         wire: Bytes,
         route: Box<dyn RequestRoute>,
     ) -> Result<SubmittedRequest, SyncAdmitError> {
+        let receiver = self.enqueue(wire, route)?;
+        match receiver.recv() {
+            Ok(Ok(submitted)) => Ok(submitted),
+            Ok(Err(error)) => Err(SyncAdmitError::Driver(error)),
+            Err(_) => Err(SyncAdmitError::Closed),
+        }
+    }
+
+    fn enqueue(
+        &self,
+        wire: Bytes,
+        route: Box<dyn RequestRoute>,
+    ) -> Result<Receiver<Result<SubmittedRequest, DriverError>>, SyncAdmitError> {
+        if wire.len() > self.max_command_bytes {
+            return Err(SyncAdmitError::Driver(DriverError::CommandTooLarge {
+                bytes: wire.len(),
+                max_bytes: self.max_command_bytes,
+            }));
+        }
+        let permit = self.budget.try_acquire(wire.len())?;
         let (response, receiver) = mpsc::sync_channel(1);
         let request = ApiRequest {
             wire,
             route,
             response,
+            _permit: permit,
         };
         match self.sender.try_send(request) {
             Ok(()) => self.wake.advance(),
             Err(TrySendError::Full(_)) => return Err(SyncAdmitError::Full),
             Err(TrySendError::Disconnected(_)) => return Err(SyncAdmitError::Closed),
         }
-        match receiver.recv() {
-            Ok(Ok(submitted)) => Ok(submitted),
-            Ok(Err(error)) => Err(SyncAdmitError::Driver(error)),
-            Err(_) => Err(SyncAdmitError::Closed),
-        }
+        Ok(receiver)
+    }
+
+    #[cfg(test)]
+    fn byte_usage(&self) -> usize {
+        self.budget.usage()
     }
 }
 
@@ -351,6 +426,7 @@ impl SyncTransport {
         state.replace_waker(Waker::from(Arc::clone(&driver_wake)));
         let (reader_sender, reader_receiver) = mpsc::sync_channel(limits.reader_events);
         let (api_sender, api_receiver) = mpsc::sync_channel(limits.api_ingress);
+        let api_ingress_budget = ApiIngressBudget::new(limits.api_ingress_bytes);
         let error = Arc::new(Mutex::new(ErrorSlot::default()));
         let interrupts =
             SyncInterrupts::new(Box::new(reader_interrupt), Box::new(writer_interrupt));
@@ -449,6 +525,12 @@ impl SyncTransport {
             ingress: Some(SyncIngress {
                 sender: api_sender,
                 wake: Arc::clone(&driver_wake),
+                budget: api_ingress_budget,
+                max_command_bytes: limits
+                    .driver
+                    .requests
+                    .max_command_bytes
+                    .min(limits.driver.outbound.max_bytes),
             }),
             stop,
             driver_wake,
@@ -510,6 +592,7 @@ fn validate_limits(limits: SyncTransportLimits) -> Result<(), SyncSpawnError> {
     for (name, value) in [
         ("reader_events", limits.reader_events),
         ("api_ingress", limits.api_ingress),
+        ("api_ingress_bytes", limits.api_ingress_bytes),
         ("reader_events_per_turn", limits.reader_events_per_turn),
         ("api_requests_per_turn", limits.api_requests_per_turn),
         ("write_batch", limits.write_batch),
@@ -655,11 +738,18 @@ fn driver_main(
                 Ok(request) => {
                     progress = true;
                     wake.advance();
-                    let result = state.admit(request.wire, request.route);
+                    let ApiRequest {
+                        wire,
+                        route,
+                        response,
+                        _permit: permit,
+                    } = request;
+                    drop(permit);
+                    let result = state.admit(wire, route);
                     if let Err(driver_error @ DriverError::WriterFailure) = result {
                         retain_driver_error(&mut state, &error, driver_error);
                     }
-                    let _ = request.response.send(result);
+                    let _ = response.send(result);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => break,
@@ -1035,10 +1125,157 @@ mod tests {
             },
             reader_events: 4,
             api_ingress: 4,
+            api_ingress_bytes: 128,
             reader_events_per_turn: 2,
             api_requests_per_turn: 2,
             write_batch: 8,
         }
+    }
+
+    fn test_ingress(
+        item_capacity: usize,
+        byte_capacity: usize,
+        max_command_bytes: usize,
+    ) -> (SyncIngress, Receiver<ApiRequest>) {
+        let (sender, receiver) = mpsc::sync_channel(item_capacity);
+        (
+            SyncIngress {
+                sender,
+                wake: ThreadWake::new(),
+                budget: ApiIngressBudget::new(byte_capacity),
+                max_command_bytes,
+            },
+            receiver,
+        )
+    }
+
+    fn terminal_route() -> Box<dyn RequestRoute> {
+        Box::new(TerminalRoute(Arc::new((
+            Mutex::new(Vec::new()),
+            Condvar::new(),
+        ))))
+    }
+
+    #[test]
+    fn zero_api_ingress_bytes_is_invalid() {
+        let mut configured = limits();
+        configured.api_ingress_bytes = 0;
+
+        assert!(matches!(
+            validate_limits(configured),
+            Err(SyncSpawnError::Limits(SyncLimitsError::Zero(
+                "api_ingress_bytes"
+            )))
+        ));
+    }
+
+    #[test]
+    fn oversized_api_command_is_rejected_without_ingress_usage() {
+        let (ingress, _receiver) = test_ingress(2, 16, 4);
+
+        assert!(matches!(
+            ingress.enqueue(Bytes::from_static(b"12345"), terminal_route()),
+            Err(SyncAdmitError::Driver(DriverError::CommandTooLarge {
+                bytes: 5,
+                max_bytes: 4,
+            }))
+        ));
+        assert_eq!(ingress.byte_usage(), 0);
+    }
+
+    #[test]
+    fn aggregate_api_bytes_saturate_before_item_slots() {
+        let (ingress, receiver) = test_ingress(2, 4, 4);
+        let response = ingress
+            .enqueue(Bytes::from_static(b"1234"), terminal_route())
+            .unwrap();
+
+        assert!(matches!(
+            ingress.enqueue(Bytes::from_static(b"5"), terminal_route()),
+            Err(SyncAdmitError::ByteFull)
+        ));
+        assert_eq!(ingress.byte_usage(), 4);
+
+        drop(receiver.recv().unwrap());
+        drop(response);
+        assert_eq!(ingress.byte_usage(), 0);
+    }
+
+    #[test]
+    fn full_api_channel_rolls_back_byte_permit() {
+        let (ingress, receiver) = test_ingress(1, 8, 4);
+        let first_response = ingress
+            .enqueue(Bytes::from_static(b"1234"), terminal_route())
+            .unwrap();
+
+        assert!(matches!(
+            ingress.enqueue(Bytes::from_static(b"5678"), terminal_route()),
+            Err(SyncAdmitError::Full)
+        ));
+        assert_eq!(ingress.byte_usage(), 4);
+
+        drop(receiver.recv().unwrap());
+        drop(first_response);
+        assert_eq!(ingress.byte_usage(), 0);
+    }
+
+    #[test]
+    fn api_ingress_arithmetic_overflow_preserves_usage() {
+        let budget = ApiIngressBudget::new(usize::MAX);
+        let baseline = budget.try_acquire(1).unwrap();
+
+        assert!(matches!(
+            budget.try_acquire(usize::MAX),
+            Err(SyncAdmitError::ByteFull)
+        ));
+        assert_eq!(budget.usage(), 1);
+
+        drop(baseline);
+        assert_eq!(budget.usage(), 0);
+    }
+
+    #[test]
+    fn driver_dequeue_releases_api_ingress_bytes_before_admission() {
+        let (input, input_control) = InputControl::new();
+        let body_gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let terminal_gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let mut transport = SyncTransport::spawn(
+            input,
+            Vec::new(),
+            limits(),
+            Some(Box::new(GatedRoute {
+                body: Arc::clone(&body_gate),
+                terminal: Arc::clone(&terminal_gate),
+            })),
+            {
+                let input_control = input_control.clone();
+                move || input_control.close()
+            },
+            || {},
+        )
+        .unwrap();
+
+        input_control.push(b"%begin 1 1 0\nbody\n%end 1 1 0\n".to_vec());
+        wait_gate_entered(&body_gate);
+        let ingress = transport.ingress();
+        let response = ingress
+            .enqueue(Bytes::from_static(b"cmd\n"), terminal_route())
+            .unwrap();
+        assert_eq!(ingress.byte_usage(), 4);
+
+        release_gate(&body_gate);
+        wait_gate_entered(&terminal_gate);
+        assert_eq!(ingress.byte_usage(), 0);
+        release_gate(&terminal_gate);
+        drop(
+            response
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(ingress.byte_usage(), 0);
+
+        transport.shutdown().unwrap();
     }
 
     fn wait_terminal(terminals: &Arc<(Mutex<usize>, Condvar)>) {
@@ -1362,21 +1599,18 @@ mod tests {
         let ingress = transport.ingress();
         let mut responses = Vec::new();
         for _ in 0..6 {
-            let (response, receiver) = mpsc::sync_channel(1);
-            ingress
-                .sender
-                .try_send(ApiRequest {
-                    wire: Bytes::from_static(b"cmd\n"),
-                    route: Box::new(RecordingRoute {
-                        bodies: Arc::new(Mutex::new(Vec::new())),
-                        terminals: Arc::new((Mutex::new(0), Condvar::new())),
-                    }),
-                    response,
-                })
-                .unwrap();
-            responses.push(receiver);
+            responses.push(
+                ingress
+                    .enqueue(
+                        Bytes::from_static(b"cmd\n"),
+                        Box::new(RecordingRoute {
+                            bodies: Arc::new(Mutex::new(Vec::new())),
+                            terminals: Arc::new((Mutex::new(0), Condvar::new())),
+                        }),
+                    )
+                    .unwrap(),
+            );
         }
-        ingress.wake.advance();
 
         release_gate(&body_gate);
         wait_gate_entered(&terminal_gate);
