@@ -39,24 +39,33 @@ impl ChunkBudget {
         })
     }
 
-    pub(crate) fn try_acquire(self: &Arc<Self>, capacity: usize) -> Option<ChunkLease> {
+    pub(crate) fn try_acquire(
+        self: &Arc<Self>,
+        capacity: usize,
+    ) -> Result<Option<ChunkLease>, InputError> {
+        if capacity > self.limit {
+            return Err(InputError::AllocationTooLarge {
+                capacity,
+                limit: self.limit,
+            });
+        }
         let mut state = self.state.lock().unwrap();
         let Some(next) = state.used.checked_add(capacity) else {
             state.waiting = true;
-            return None;
+            return Ok(None);
         };
         if next > self.limit {
             state.waiting = true;
-            return None;
+            return Ok(None);
         }
         state.used = next;
         state.waiting = false;
         state.wake_pending = false;
         state.waker = None;
-        Some(ChunkLease {
+        Ok(Some(ChunkLease {
             budget: Arc::clone(self),
             capacity,
-        })
+        }))
     }
 
     /// Registers the latest task interested in retrying a failed acquisition.
@@ -198,6 +207,8 @@ pub(crate) enum InputError {
     InvalidLimits(&'static str),
     #[error("buffered input would exceed {limit} bytes")]
     BufferTooLarge { limit: usize },
+    #[error("input backing allocation of {capacity} bytes exceeds retained byte limit {limit}")]
+    AllocationTooLarge { capacity: usize, limit: usize },
     #[error("input line exceeds {limit} bytes")]
     LineTooLarge { limit: usize },
     #[error("input is not UTF-8 at byte {valid_up_to}")]
@@ -251,11 +262,13 @@ impl LineDecoder {
                 "buffered input limit exceeds retained allocation budget",
             ));
         }
+        let buffer = Self::bounded_buffer(limits.initial_capacity, limits.max_retained_bytes)?;
+        let spare = Self::bounded_buffer(limits.initial_capacity, limits.max_retained_bytes)?;
         Ok(Self {
             limits,
             budget: ChunkBudget::new(limits.max_retained_bytes),
-            buffer: BytesMut::with_capacity(limits.initial_capacity),
-            spare: BytesMut::with_capacity(limits.initial_capacity),
+            buffer,
+            spare,
             read_scratch: Vec::with_capacity(limits.read_chunk_capacity),
             eof: false,
         })
@@ -312,7 +325,7 @@ impl LineDecoder {
                 limit: self.limits.max_buffered_bytes,
             });
         }
-        self.ensure_capacity(buffered);
+        self.ensure_capacity(buffered)?;
         self.buffer.extend_from_slice(fragment);
         self.emit_into(output)
     }
@@ -360,7 +373,7 @@ impl LineDecoder {
                 limit: self.limits.max_buffered_bytes,
             });
         }
-        self.ensure_capacity(buffered);
+        self.ensure_capacity(buffered)?;
         self.buffer.put_slice(&self.read_scratch[..read]);
         self.emit_into(output)
     }
@@ -388,13 +401,25 @@ impl LineDecoder {
         Ok(())
     }
 
-    fn ensure_capacity(&mut self, needed: usize) {
-        if needed <= self.buffer.capacity() {
-            return;
+    fn bounded_buffer(capacity: usize, limit: usize) -> Result<BytesMut, InputError> {
+        let buffer = BytesMut::with_capacity(capacity);
+        if buffer.capacity() > limit {
+            return Err(InputError::AllocationTooLarge {
+                capacity: buffer.capacity(),
+                limit,
+            });
         }
-        let mut replacement = BytesMut::with_capacity(needed);
+        Ok(buffer)
+    }
+
+    fn ensure_capacity(&mut self, needed: usize) -> Result<(), InputError> {
+        if needed <= self.buffer.capacity() {
+            return Ok(());
+        }
+        let mut replacement = Self::bounded_buffer(needed, self.limits.max_retained_bytes)?;
         replacement.extend_from_slice(&self.buffer);
         self.buffer = replacement;
+        Ok(())
     }
 
     fn emit_into(
@@ -414,7 +439,7 @@ impl LineDecoder {
         }
 
         let capacity = self.buffer.capacity();
-        let Some(lease) = self.budget.try_acquire(capacity) else {
+        let Some(lease) = self.budget.try_acquire(capacity)? else {
             return Ok(DecodeOutcome {
                 emitted: 0,
                 status: DecodeStatus::Backpressured,
@@ -424,10 +449,10 @@ impl LineDecoder {
         let tail = &self.buffer[complete_end..];
         let next_capacity = self.limits.initial_capacity.max(tail.len());
         let mut next = std::mem::take(&mut self.spare);
-        if next.capacity() < next_capacity {
-            next.reserve(next_capacity - next.len());
-        }
         next.clear();
+        if next.capacity() < next_capacity {
+            next = Self::bounded_buffer(next_capacity, self.limits.max_retained_bytes)?;
+        }
         next.extend_from_slice(tail);
         let mut completed = std::mem::replace(&mut self.buffer, next);
         // The completed backing allocation is retained by the output lines, so
@@ -609,11 +634,62 @@ mod tests {
         let blocked = decoder.push(b"second\n", &mut second).unwrap();
         assert_eq!(blocked.status, DecodeStatus::Backpressured);
         assert!(second.is_empty());
+        let wake_count = Arc::new(WakeCount::default());
+        decoder
+            .budget()
+            .register_waker(&Waker::from(Arc::clone(&wake_count)));
         drop(first);
+        assert_eq!(wake_count.0.load(Ordering::SeqCst), 1);
 
         let retried = decoder.push(b"", &mut second).unwrap();
         assert_eq!(retried.status, DecodeStatus::Progress);
         assert_eq!(text(&second), ["second"]);
+    }
+
+    #[test]
+    fn non_power_of_two_limit_never_creates_an_unleasable_allocation() {
+        let mut decoder = LineDecoder::new(ReaderLimits {
+            initial_capacity: 32,
+            read_chunk_capacity: 50,
+            max_line_bytes: 49,
+            max_retained_bytes: 50,
+            max_buffered_bytes: 50,
+        })
+        .unwrap();
+        let mut first = VecDeque::new();
+        let mut fragment = b"a\n".to_vec();
+        fragment.extend_from_slice(&[b'x'; 48]);
+
+        decoder.push(&fragment, &mut first).unwrap();
+        assert_eq!(text(&first), ["a"]);
+        assert!(decoder.buffer.capacity() <= 50);
+        drop(first);
+
+        let mut tail = VecDeque::new();
+        let outcome = decoder.push(b"\n", &mut tail).unwrap();
+        assert_eq!(outcome.status, DecodeStatus::Progress);
+        assert_eq!(tail[0].as_str(), "x".repeat(48));
+        assert!(tail[0].allocation_capacity() <= 50);
+    }
+
+    #[test]
+    fn reader_limit_arithmetic_boundaries_are_checked() {
+        let boundary = ReaderLimits {
+            initial_capacity: 1,
+            read_chunk_capacity: 1,
+            max_line_bytes: usize::MAX - 1,
+            max_retained_bytes: usize::MAX,
+            max_buffered_bytes: usize::MAX,
+        };
+        LineDecoder::new(boundary).unwrap();
+
+        assert!(matches!(
+            LineDecoder::new(ReaderLimits {
+                max_line_bytes: usize::MAX,
+                ..boundary
+            }),
+            Err(InputError::InvalidLimits(_))
+        ));
     }
 
     struct PartialReader {
@@ -745,8 +821,8 @@ mod tests {
     #[test]
     fn lease_release_wakes_latest_registered_waiter() {
         let budget = ChunkBudget::new(4);
-        let lease = budget.try_acquire(4).unwrap();
-        assert!(budget.try_acquire(1).is_none());
+        let lease = budget.try_acquire(4).unwrap().unwrap();
+        assert!(budget.try_acquire(1).unwrap().is_none());
         let first = Arc::new(WakeCount::default());
         let latest = Arc::new(WakeCount::default());
         budget.register_waker(&Waker::from(Arc::clone(&first)));
@@ -761,8 +837,8 @@ mod tests {
     #[test]
     fn lease_release_before_registration_is_sticky() {
         let budget = ChunkBudget::new(4);
-        let lease = budget.try_acquire(4).unwrap();
-        assert!(budget.try_acquire(1).is_none());
+        let lease = budget.try_acquire(4).unwrap().unwrap();
+        assert!(budget.try_acquire(1).unwrap().is_none());
         drop(lease);
         let count = Arc::new(WakeCount::default());
         let waker = Waker::from(Arc::clone(&count));
@@ -771,5 +847,18 @@ mod tests {
         budget.register_waker(&waker);
 
         assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn allocation_larger_than_entire_budget_is_fatal() {
+        let budget = ChunkBudget::new(4);
+
+        assert!(matches!(
+            budget.try_acquire(5),
+            Err(InputError::AllocationTooLarge {
+                capacity: 5,
+                limit: 4
+            })
+        ));
     }
 }
