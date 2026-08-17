@@ -448,6 +448,7 @@ pub(crate) struct OutboundWriter<W: Write> {
     output: W,
     consumer: Option<OutboundConsumer>,
     feedback: Arc<WriterFeedback>,
+    terminal_error: Option<io::Error>,
     batch: VecDeque<QueuedCommand>,
     batch_limit: usize,
     consumer_closed: bool,
@@ -460,6 +461,7 @@ impl<W: Write> OutboundWriter<W> {
             output,
             consumer: Some(consumer),
             feedback,
+            terminal_error: None,
             batch: VecDeque::with_capacity(DEFAULT_WRITE_BATCH),
             batch_limit: DEFAULT_WRITE_BATCH,
             consumer_closed: false,
@@ -492,13 +494,14 @@ impl<W: Write> OutboundWriter<W> {
         self.write_batch(&mut completed)
     }
 
-    pub(crate) fn run(mut self, mut completed: impl FnMut(RequestId)) {
+    pub(crate) fn run(mut self, mut completed: impl FnMut(RequestId)) -> Option<io::Error> {
         loop {
             self.fill_batch(true);
             match self.write_batch(&mut completed) {
                 PumpBatchResult::Wrote(_) => {}
                 PumpBatchResult::Idle => unreachable!("blocking batch drain cannot be idle"),
-                PumpBatchResult::Closed | PumpBatchResult::Fatal => return,
+                PumpBatchResult::Closed => return None,
+                PumpBatchResult::Fatal => return self.terminal_error.take(),
             }
         }
     }
@@ -581,7 +584,11 @@ impl<W: Write> OutboundWriter<W> {
     }
 
     fn fail_batch(&mut self, error: io::Error) -> PumpBatchResult {
-        self.feedback.report_fatal(error);
+        if self.terminal_error.is_none() {
+            self.feedback
+                .report_fatal(io::Error::new(error.kind(), error.to_string()));
+            self.terminal_error = Some(error);
+        }
         self.batch.clear();
         self.consumer.take();
         PumpBatchResult::Fatal

@@ -367,11 +367,15 @@ impl SyncTransport {
                     "tmux-control-writer",
                     Box::new({
                         let driver_wake = Arc::clone(&driver_wake);
+                        let error = Arc::clone(&error);
                         move || {
-                            writer_resources
+                            let writer_error = writer_resources
                                 .writer(output)
                                 .with_batch_limit(limits.write_batch)
                                 .run(|_| driver_wake.advance());
+                            if let Some(writer_error) = writer_error {
+                                retain_error(&error, SyncTransportError::Writer(writer_error));
+                            }
                             driver_wake.advance();
                         }
                     }),
@@ -1609,6 +1613,19 @@ mod tests {
         state: Arc<(Mutex<BlockingWriterState>, Condvar)>,
     }
 
+    fn wait_writer_state(
+        state: &Arc<(Mutex<BlockingWriterState>, Condvar)>,
+        ready: impl Fn(&BlockingWriterState) -> bool,
+        message: &str,
+    ) {
+        let (state, changed) = &**state;
+        let state = state.lock().unwrap();
+        let (state, timeout) = changed
+            .wait_timeout_while(state, Duration::from_secs(2), |state| !ready(state))
+            .unwrap();
+        assert!(!timeout.timed_out() && ready(&state), "{}", message);
+    }
+
     impl Write for BlockingWriter {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {
             let (state, changed) = &*self.state;
@@ -1684,6 +1701,110 @@ mod tests {
 
         transport.shutdown().unwrap();
         assert_eq!(output_interrupts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn eof_before_late_writer_failure_retains_the_writer_error() {
+        let (input, input_control) = InputControl::new();
+        let writer_state = Arc::new((Mutex::new(BlockingWriterState::default()), Condvar::new()));
+        let mut transport = SyncTransport::spawn(
+            input,
+            BlockingWriter {
+                state: Arc::clone(&writer_state),
+            },
+            limits(),
+            None,
+            {
+                let input_control = input_control.clone();
+                move || input_control.close()
+            },
+            {
+                let writer_state = Arc::clone(&writer_state);
+                move || {
+                    let (state, changed) = &*writer_state;
+                    state.lock().unwrap().interrupted = true;
+                    changed.notify_all();
+                }
+            },
+        )
+        .unwrap();
+        let terminals = Arc::new((Mutex::new(0), Condvar::new()));
+        let _submitted = transport
+            .ingress()
+            .admit(
+                Bytes::from_static(b"cmd\n"),
+                Box::new(RecordingRoute {
+                    bodies: Arc::new(Mutex::new(Vec::new())),
+                    terminals,
+                }),
+            )
+            .unwrap();
+        wait_writer_state(&writer_state, |state| state.entered, "writer did not block");
+
+        input_control.close();
+        wait_writer_state(
+            &writer_state,
+            |state| state.interrupted,
+            "EOF did not interrupt the writer",
+        );
+        transport.shutdown().unwrap();
+
+        assert!(matches!(
+            transport.take_error(),
+            Some(SyncTransportError::Writer(error)) if error.kind() == ErrorKind::BrokenPipe
+        ));
+    }
+
+    #[test]
+    fn input_error_before_late_writer_failure_wins() {
+        let (input, input_control) = InputControl::new();
+        let writer_state = Arc::new((Mutex::new(BlockingWriterState::default()), Condvar::new()));
+        let mut transport = SyncTransport::spawn(
+            input,
+            BlockingWriter {
+                state: Arc::clone(&writer_state),
+            },
+            limits(),
+            None,
+            {
+                let input_control = input_control.clone();
+                move || input_control.close()
+            },
+            {
+                let writer_state = Arc::clone(&writer_state);
+                move || {
+                    let (state, changed) = &*writer_state;
+                    state.lock().unwrap().interrupted = true;
+                    changed.notify_all();
+                }
+            },
+        )
+        .unwrap();
+        let terminals = Arc::new((Mutex::new(0), Condvar::new()));
+        let _submitted = transport
+            .ingress()
+            .admit(
+                Bytes::from_static(b"cmd\n"),
+                Box::new(RecordingRoute {
+                    bodies: Arc::new(Mutex::new(Vec::new())),
+                    terminals,
+                }),
+            )
+            .unwrap();
+        wait_writer_state(&writer_state, |state| state.entered, "writer did not block");
+
+        input_control.push(vec![0xff, b'\n']);
+        wait_writer_state(
+            &writer_state,
+            |state| state.interrupted,
+            "input failure did not interrupt the writer",
+        );
+        transport.shutdown().unwrap();
+
+        assert!(matches!(
+            transport.take_error(),
+            Some(SyncTransportError::Input(InputError::InvalidUtf8 { .. }))
+        ));
     }
 
     struct FailWriter;
