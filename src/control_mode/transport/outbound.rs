@@ -526,6 +526,13 @@ impl<W: Write> OutboundWriter<W> {
         let mut command = 0;
         let mut offset = 0;
         while command < count {
+            while command < count && self.batch[command].envelope.wire_len() == offset {
+                command += 1;
+                offset = 0;
+            }
+            if command == count {
+                break;
+            }
             let mut slices = [IoSlice::new(&[]); DEFAULT_WRITE_BATCH];
             let mut slice_count = 0;
             for (index, entry) in self.batch.iter().enumerate().skip(command) {
@@ -866,6 +873,26 @@ mod tests {
         );
         assert_eq!(producer.usage(), OutboundUsage::default());
         assert_eq!(store.used_bytes(), 0);
+    }
+
+    #[test]
+    fn empty_commands_complete_in_order_without_false_write_zero() {
+        let (producer, consumer, _feedback) = outbound_queue(limits(2, 1));
+        let mut store = CommandStore::new(1);
+        let empty = RequestId::from_parts(0, 1);
+        let nonempty = RequestId::from_parts(1, 1);
+        publish(&producer, &mut store, empty, b"");
+        publish(&producer, &mut store, nonempty, b"x");
+        let mut writer = OutboundWriter::new(VectoredWriter::default(), consumer);
+        let mut completed = Vec::new();
+
+        assert_eq!(
+            writer.pump_batch(|request| completed.push(request)),
+            PumpBatchResult::Wrote(2)
+        );
+        assert_eq!(completed, [empty, nonempty]);
+        assert_eq!(writer.output.calls, vec![vec![1]]);
+        assert_eq!(writer.output.bytes, b"x");
     }
 
     #[test]
