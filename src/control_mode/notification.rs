@@ -34,10 +34,7 @@ pub enum Notification {
     WindowClose(String),
     /// `%window-pane-changed @window %pane`
     #[cfg(feature = "tmux_2_5")]
-    WindowPaneChanged {
-        window_id: String,
-        pane_id: String,
-    },
+    WindowPaneChanged { window_id: String, pane_id: String },
     /// `%window-renamed @window new-name`
     #[cfg(feature = "tmux_1_8")]
     WindowRenamed { window_id: String, name: String },

@@ -198,7 +198,8 @@ impl ControlSession {
                 // Jobs that arrived while a block was in flight; tmux processes
                 // commands serially, so we hold these and start the next when
                 // the current block completes.
-                let mut pending: std::collections::VecDeque<Msg> = std::collections::VecDeque::new();
+                let mut pending: std::collections::VecDeque<Msg> =
+                    std::collections::VecDeque::new();
 
                 // Inline helper: set inflight and write a command line to tmux.
                 macro_rules! start_job {

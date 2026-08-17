@@ -107,12 +107,7 @@ fn notification_routed_when_interested() {
         notifications: NotificationSet::WINDOW_RENAMED,
     };
     let mut h = CaptureHandler::default();
-    pump(
-        &mut parser,
-        &interest,
-        &mut h,
-        "%window-renamed @0 my name",
-    );
+    pump(&mut parser, &interest, &mut h, "%window-renamed @0 my name");
     assert_eq!(h.notifications.len(), 1);
     assert!(matches!(
         &h.notifications[0],
@@ -133,7 +128,10 @@ fn notification_skipped_when_not_interested() {
     };
     let mut h = CaptureHandler::default();
     pump(&mut parser, &interest, &mut h, "%window-renamed @0 x");
-    assert!(h.notifications.is_empty(), "unwanted notification must not be routed");
+    assert!(
+        h.notifications.is_empty(),
+        "unwanted notification must not be routed"
+    );
 }
 
 #[test]
@@ -262,7 +260,10 @@ fn raw_command_collects_body_lines() {
     let reply = cmd.finish().unwrap();
     assert_eq!(
         reply,
-        vec!["0: main (1 wins)".to_string(), "1: other (2 wins)".to_string()]
+        vec![
+            "0: main (1 wins)".to_string(),
+            "1: other (2 wins)".to_string()
+        ]
     );
 }
 
@@ -294,7 +295,16 @@ fn control_session_executes_command() {
     let sock = format!("tic-cm-{}", std::process::id());
     let session = format!("s{}", std::process::id());
     let created = StdCommand::new("tmux")
-        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .args([
+            "-L",
+            &sock,
+            "new-session",
+            "-d",
+            "-s",
+            &session,
+            "sleep",
+            "60",
+        ])
         .status()
         .unwrap()
         .success();
@@ -317,7 +327,10 @@ fn control_session_executes_command() {
         .args(["-L", &sock, "kill-server"])
         .status();
 
-    assert!(!reply.is_empty(), "display-message should produce a body line");
+    assert!(
+        !reply.is_empty(),
+        "display-message should produce a body line"
+    );
     assert!(
         reply[0].starts_with('$'),
         "session id should start with '$': {reply:?}"
@@ -427,7 +440,16 @@ fn list_panes_live() {
     let session = format!("s{}", std::process::id());
     let spaced_window = format!("my win {}", std::process::id());
     let created = StdCommand::new("tmux")
-        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .args([
+            "-L",
+            &sock,
+            "new-session",
+            "-d",
+            "-s",
+            &session,
+            "sleep",
+            "60",
+        ])
         .status()
         .unwrap()
         .success();
@@ -451,7 +473,9 @@ fn list_panes_live() {
     let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
     let panes = cs.execute(ListPanes::new()).unwrap();
     drop(cs);
-    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+    let _ = StdCommand::new("tmux")
+        .args(["-L", &sock, "kill-server"])
+        .status();
 
     assert!(!panes.is_empty(), "expected at least one pane: {panes:?}");
     // the spaced name must survive quoting intact
@@ -536,7 +560,16 @@ fn list_windows_live() {
     let session = format!("s{}", std::process::id());
     let spaced_window = format!("my win {}", std::process::id());
     let created = StdCommand::new("tmux")
-        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .args([
+            "-L",
+            &sock,
+            "new-session",
+            "-d",
+            "-s",
+            &session,
+            "sleep",
+            "60",
+        ])
         .status()
         .unwrap()
         .success();
@@ -559,9 +592,14 @@ fn list_windows_live() {
     let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
     let windows = cs.execute(ListWindows::new().target(&session)).unwrap();
     drop(cs);
-    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+    let _ = StdCommand::new("tmux")
+        .args(["-L", &sock, "kill-server"])
+        .status();
 
-    assert!(!windows.is_empty(), "expected at least one window: {windows:?}");
+    assert!(
+        !windows.is_empty(),
+        "expected at least one window: {windows:?}"
+    );
     assert!(
         windows.iter().all(|w| w.window_name == spaced_window),
         "spaced window name must survive quoting: {windows:?}"
@@ -645,7 +683,10 @@ fn list_clients_render_is_stable() {
     assert!(rendered.starts_with("list-clients -F "), "{rendered}");
     assert!(rendered.contains("#{client_name}"), "{rendered}");
     // tab separator, not space-delimited #{q:}
-    assert!(rendered.contains('\t'), "expected tab separator: {rendered}");
+    assert!(
+        rendered.contains('\t'),
+        "expected tab separator: {rendered}"
+    );
 
     let with_target = ListClients::new().target("s0").render();
     assert!(with_target.contains("-t "), "{with_target}");
@@ -670,7 +711,16 @@ fn list_clients_live() {
     let sock = format!("tic-lc-{}", std::process::id());
     let session = format!("s{}", std::process::id());
     let created = StdCommand::new("tmux")
-        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .args([
+            "-L",
+            &sock,
+            "new-session",
+            "-d",
+            "-s",
+            &session,
+            "sleep",
+            "60",
+        ])
         .status()
         .unwrap()
         .success();
@@ -687,9 +737,14 @@ fn list_clients_live() {
     let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
     let clients = cs.execute(ListClients::new()).unwrap();
     drop(cs);
-    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+    let _ = StdCommand::new("tmux")
+        .args(["-L", &sock, "kill-server"])
+        .status();
 
-    assert!(!clients.is_empty(), "expected at least one client: {clients:?}");
+    assert!(
+        !clients.is_empty(),
+        "expected at least one client: {clients:?}"
+    );
     // The control-mode attach itself is a client in control mode — prove the
     // field round-trips.
     assert!(
@@ -765,7 +820,16 @@ fn list_buffers_live() {
     let session = format!("s{}", std::process::id());
     let payload = format!("tic-data-{}", std::process::id());
     let created = StdCommand::new("tmux")
-        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .args([
+            "-L",
+            &sock,
+            "new-session",
+            "-d",
+            "-s",
+            &session,
+            "sleep",
+            "60",
+        ])
         .status()
         .unwrap()
         .success();
@@ -787,9 +851,13 @@ fn list_buffers_live() {
         .unwrap();
     let buffers = cs.execute(ListBuffers::new()).unwrap();
     drop(cs);
-    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+    let _ = StdCommand::new("tmux")
+        .args(["-L", &sock, "kill-server"])
+        .status();
 
-    let ours = buffers.iter().find(|b| b.buffer_size == Some(payload.len() as u64));
+    let ours = buffers
+        .iter()
+        .find(|b| b.buffer_size == Some(payload.len() as u64));
     assert!(
         ours.is_some(),
         "expected a buffer of size {}: {buffers:?}",
@@ -853,8 +921,15 @@ fn capture_pane_live() {
     let mark = format!("TICMARK-{}", std::process::id());
     let created = StdCommand::new("tmux")
         .args([
-            "-L", &sock, "new-session", "-d", "-s", &session,
-            "sh", "-c", &format!("printf '{}\\n'; sleep 60", mark),
+            "-L",
+            &sock,
+            "new-session",
+            "-d",
+            "-s",
+            &session,
+            "sh",
+            "-c",
+            &format!("printf '{}\\n'; sleep 60", mark),
         ])
         .status()
         .unwrap()
@@ -874,7 +949,9 @@ fn capture_pane_live() {
     let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
     let captured = cs.execute(CapturePane::new().target(&session)).unwrap();
     drop(cs);
-    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+    let _ = StdCommand::new("tmux")
+        .args(["-L", &sock, "kill-server"])
+        .status();
 
     assert!(
         captured.contains(&mark),
@@ -934,7 +1011,10 @@ fn show_options_render_is_stable() {
     // Crucially: show-options does NOT support -F. The render must never emit one.
     let rendered = ShowOptions::new().server().render();
     assert_eq!(rendered, "show-options -s");
-    assert!(!rendered.contains(" -F"), "show-options has no -F: {rendered}");
+    assert!(
+        !rendered.contains(" -F"),
+        "show-options has no -F: {rendered}"
+    );
 
     let rich = ShowOptions::new().window().global().hidden().render();
     for flag in [" -g", " -w", " -H"] {
@@ -961,7 +1041,16 @@ fn show_options_live() {
     let sock = format!("tic-so-{}", std::process::id());
     let session = format!("s{}", std::process::id());
     let created = StdCommand::new("tmux")
-        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .args([
+            "-L",
+            &sock,
+            "new-session",
+            "-d",
+            "-s",
+            &session,
+            "sleep",
+            "60",
+        ])
         .status()
         .unwrap()
         .success();
@@ -978,7 +1067,9 @@ fn show_options_live() {
     let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
     let opts = cs.execute(ShowOptions::new().server()).unwrap();
     drop(cs);
-    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+    let _ = StdCommand::new("tmux")
+        .args(["-L", &sock, "kill-server"])
+        .status();
 
     assert!(!opts.is_empty(), "expected server options: {opts:?}");
     assert!(
@@ -1011,7 +1102,9 @@ fn list_keys_parses_columnar_with_spaced_command() {
 
     // Command with internal spaces and an escaped separator.
     let mut cmd = ListKeys::new();
-    cmd.push_body_line("bind-key -T root MouseDown1Pane            select-pane -t = \\; send-keys -M");
+    cmd.push_body_line(
+        "bind-key -T root MouseDown1Pane            select-pane -t = \\; send-keys -M",
+    );
     let b = &cmd.finish().unwrap()[0];
     assert_eq!(b.key_table, "root");
     assert_eq!(b.key, "MouseDown1Pane");
@@ -1061,7 +1154,16 @@ fn list_keys_live() {
     let sock = format!("tic-lk-{}", std::process::id());
     let session = format!("s{}", std::process::id());
     let created = StdCommand::new("tmux")
-        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .args([
+            "-L",
+            &sock,
+            "new-session",
+            "-d",
+            "-s",
+            &session,
+            "sleep",
+            "60",
+        ])
         .status()
         .unwrap()
         .success();
@@ -1078,15 +1180,22 @@ fn list_keys_live() {
     let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
     let bindings = cs.execute(ListKeys::new().table("prefix")).unwrap();
     drop(cs);
-    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+    let _ = StdCommand::new("tmux")
+        .args(["-L", &sock, "kill-server"])
+        .status();
 
-    assert!(!bindings.is_empty(), "expected prefix bindings: {bindings:?}");
+    assert!(
+        !bindings.is_empty(),
+        "expected prefix bindings: {bindings:?}"
+    );
     assert!(
         bindings.iter().all(|b| b.key_table == "prefix"),
         "all bindings should be from the prefix table: {bindings:?}"
     );
     assert!(
-        bindings.iter().all(|b| !b.key.is_empty() && !b.command.is_empty()),
+        bindings
+            .iter()
+            .all(|b| !b.key.is_empty() && !b.command.is_empty()),
         "key and command must be populated: {bindings:?}"
     );
 }
@@ -1123,7 +1232,10 @@ fn show_environment_render_is_stable() {
     // show-environment has no -F.
     let rendered = ShowEnvironment::new().global().render();
     assert_eq!(rendered, "show-environment -g");
-    assert!(!rendered.contains(" -F"), "show-environment has no -F: {rendered}");
+    assert!(
+        !rendered.contains(" -F"),
+        "show-environment has no -F: {rendered}"
+    );
 
     let rich = ShowEnvironment::new()
         .target("my-session")
@@ -1155,7 +1267,16 @@ fn show_environment_live() {
     let sock = format!("tic-se-{}", std::process::id());
     let session = format!("s{}", std::process::id());
     let created = StdCommand::new("tmux")
-        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .args([
+            "-L",
+            &sock,
+            "new-session",
+            "-d",
+            "-s",
+            &session,
+            "sleep",
+            "60",
+        ])
         .status()
         .unwrap()
         .success();
@@ -1163,7 +1284,11 @@ fn show_environment_live() {
     // Seed three session env vars: spaced value, empty value, and a value with
     // an embedded '=' (which must round-trip through the first-'=' split).
     let spaced = format!("v{}", std::process::id());
-    for (k, v) in [("TIC_SPACED", spaced.as_str()), ("TIC_EMPTY", ""), ("TIC_EQ", "x=y")] {
+    for (k, v) in [
+        ("TIC_SPACED", spaced.as_str()),
+        ("TIC_EMPTY", ""),
+        ("TIC_EQ", "x=y"),
+    ] {
         let set = StdCommand::new("tmux")
             .args(["-L", &sock, "set-environment", "-t", &session, k, v])
             .status()
@@ -1182,10 +1307,16 @@ fn show_environment_live() {
 
     let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
     let env = cs
-        .execute(ShowEnvironment::new().target(&session).variable("TIC_SPACED"))
+        .execute(
+            ShowEnvironment::new()
+                .target(&session)
+                .variable("TIC_SPACED"),
+        )
         .unwrap();
     drop(cs);
-    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+    let _ = StdCommand::new("tmux")
+        .args(["-L", &sock, "kill-server"])
+        .status();
 
     assert_eq!(env.len(), 1, "single-variable query: {env:?}");
     assert_eq!(env[0].name, "TIC_SPACED");
@@ -1241,9 +1372,16 @@ fn show_hooks_render_is_stable() {
     // show-hooks has no -F.
     let rendered = ShowHooks::new().global().render();
     assert_eq!(rendered, "show-hooks -g");
-    assert!(!rendered.contains(" -F"), "show-hooks has no -F: {rendered}");
+    assert!(
+        !rendered.contains(" -F"),
+        "show-hooks has no -F: {rendered}"
+    );
 
-    let rich = ShowHooks::new().window().target("s0:0.0").hook("alert-activity").render();
+    let rich = ShowHooks::new()
+        .window()
+        .target("s0:0.0")
+        .hook("alert-activity")
+        .render();
     assert!(rich.starts_with("show-hooks "), "{rich}");
     for flag in [" -w", " -t "] {
         assert!(rich.contains(flag), "missing {flag:?}: {rich}");
@@ -1270,7 +1408,16 @@ fn show_hooks_live() {
     let session = format!("s{}", std::process::id());
     let mark = format!("TICMARK{}", std::process::id());
     let created = StdCommand::new("tmux")
-        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .args([
+            "-L",
+            &sock,
+            "new-session",
+            "-d",
+            "-s",
+            &session,
+            "sleep",
+            "60",
+        ])
         .status()
         .unwrap()
         .success();
@@ -1297,7 +1444,9 @@ fn show_hooks_live() {
     let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
     let hooks = cs.execute(ShowHooks::new().global()).unwrap();
     drop(cs);
-    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+    let _ = StdCommand::new("tmux")
+        .args(["-L", &sock, "kill-server"])
+        .status();
 
     assert!(!hooks.is_empty(), "expected global hooks: {hooks:?}");
     assert!(
@@ -1306,7 +1455,10 @@ fn show_hooks_live() {
     );
     // The hook we set comes back as alert-activity[0] with our mark in the command.
     let ours = hooks.iter().find(|h| h.name.starts_with("alert-activity"));
-    assert!(ours.is_some(), "alert-activity hook should be present: {hooks:?}");
+    assert!(
+        ours.is_some(),
+        "alert-activity hook should be present: {hooks:?}"
+    );
     let ours = ours.unwrap();
     assert!(
         ours.command.contains(&mark),
@@ -1331,7 +1483,10 @@ fn list_commands_parses_name_alias_usage() {
     let c = &cmds[0];
     assert_eq!(c.name, "attach-session");
     assert_eq!(c.alias, "attach");
-    assert_eq!(c.usage, "[-dErx] [-c working-directory] [-t target-session]");
+    assert_eq!(
+        c.usage,
+        "[-dErx] [-c working-directory] [-t target-session]"
+    );
 }
 
 #[test]
@@ -1363,8 +1518,14 @@ fn list_commands_render_is_stable() {
     assert!(rendered.starts_with("list-commands -F "), "{rendered}");
     // The format MUST be quoted (unquoted -F #{…} is rejected by tmux's
     // control-mode argument parser) and tab-separated.
-    assert!(rendered.contains("\"#{command_list_name}"), "format must be quoted: {rendered}");
-    assert!(rendered.contains('\t'), "expected tab separator: {rendered}");
+    assert!(
+        rendered.contains("\"#{command_list_name}"),
+        "format must be quoted: {rendered}"
+    );
+    assert!(
+        rendered.contains('\t'),
+        "expected tab separator: {rendered}"
+    );
 
     let one = ListCommands::new().command("attach-session").render();
     assert!(one.contains("attach-session"), "{one}");
@@ -1388,7 +1549,16 @@ fn list_commands_live() {
     let sock = format!("tic-lcm-{}", std::process::id());
     let session = format!("s{}", std::process::id());
     let created = StdCommand::new("tmux")
-        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .args([
+            "-L",
+            &sock,
+            "new-session",
+            "-d",
+            "-s",
+            &session,
+            "sleep",
+            "60",
+        ])
         .status()
         .unwrap()
         .success();
@@ -1405,9 +1575,13 @@ fn list_commands_live() {
     let cs = ControlSession::new(child, Interest::default(), Box::new(NoopHandler)).unwrap();
     let cmds = cs.execute(ListCommands::new()).unwrap();
     // And a filtered single-command query, to exercise the positional.
-    let one = cs.execute(ListCommands::new().command("list-commands")).unwrap();
+    let one = cs
+        .execute(ListCommands::new().command("list-commands"))
+        .unwrap();
     drop(cs);
-    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+    let _ = StdCommand::new("tmux")
+        .args(["-L", &sock, "kill-server"])
+        .status();
 
     assert!(!cmds.is_empty(), "expected tmux commands: {cmds:?}");
     // list-commands itself should be in the full listing.
@@ -1493,14 +1667,31 @@ fn find_window_live() {
     let session = format!("s{}", std::process::id());
     let window_name = format!("findme{}", std::process::id());
     let created = StdCommand::new("tmux")
-        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .args([
+            "-L",
+            &sock,
+            "new-session",
+            "-d",
+            "-s",
+            &session,
+            "sleep",
+            "60",
+        ])
         .status()
         .unwrap()
         .success();
     assert!(created, "creating session");
     // A window whose name matches our glob, scoped to this session.
     let added = StdCommand::new("tmux")
-        .args(["-L", &sock, "new-window", "-t", &session, "-n", &window_name])
+        .args([
+            "-L",
+            &sock,
+            "new-window",
+            "-t",
+            &session,
+            "-n",
+            &window_name,
+        ])
         .status()
         .unwrap()
         .success();
@@ -1518,10 +1709,16 @@ fn find_window_live() {
     // find-window produces no stdout (it enters window mode); a valid search
     // simply returns Ok(()). Match the window name with a name-only glob.
     let reply = cs
-        .execute(FindWindow::new(format!("{}*", std::process::id())).name().target(&session))
+        .execute(
+            FindWindow::new(format!("{}*", std::process::id()))
+                .name()
+                .target(&session),
+        )
         .unwrap();
     drop(cs);
-    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+    let _ = StdCommand::new("tmux")
+        .args(["-L", &sock, "kill-server"])
+        .status();
 
     assert_eq!(reply, (), "find-window reply is unit (no stdout)");
 }
@@ -1582,7 +1779,16 @@ fn show_buffer_live() {
     let session = format!("s{}", std::process::id());
     let payload = format!("TICMARK-{}", std::process::id());
     let created = StdCommand::new("tmux")
-        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .args([
+            "-L",
+            &sock,
+            "new-session",
+            "-d",
+            "-s",
+            &session,
+            "sleep",
+            "60",
+        ])
         .status()
         .unwrap()
         .success();
@@ -1604,7 +1810,9 @@ fn show_buffer_live() {
         .unwrap();
     let contents = cs.execute(ShowBuffer::new()).unwrap();
     drop(cs);
-    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+    let _ = StdCommand::new("tmux")
+        .args(["-L", &sock, "kill-server"])
+        .status();
 
     assert_eq!(
         contents, payload,
@@ -1659,7 +1867,16 @@ fn has_session_live() {
     let sock = format!("tic-hs-{}", std::process::id());
     let session = format!("s{}", std::process::id());
     let created = StdCommand::new("tmux")
-        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .args([
+            "-L",
+            &sock,
+            "new-session",
+            "-d",
+            "-s",
+            &session,
+            "sleep",
+            "60",
+        ])
         .status()
         .unwrap()
         .success();
@@ -1677,7 +1894,11 @@ fn has_session_live() {
 
     // Existing session: ok, reply is ().
     let reply = cs.execute(HasSession::new().target(&session)).unwrap();
-    assert_eq!(reply, (), "has-session reply is unit for an existing session");
+    assert_eq!(
+        reply,
+        (),
+        "has-session reply is unit for an existing session"
+    );
 
     // Missing session: the %error block surfaces as Err — the whole signal.
     let missing = cs.execute(HasSession::new().target("tic-does-not-exist"));
@@ -1687,7 +1908,9 @@ fn has_session_live() {
     );
 
     drop(cs);
-    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+    let _ = StdCommand::new("tmux")
+        .args(["-L", &sock, "kill-server"])
+        .status();
 }
 
 // --- serde: every reply/event type impls Serialize ----------------------

@@ -366,8 +366,7 @@ pub struct ListBuffers {
     buffers: Vec<Buffer>,
 }
 
-const LIST_BUFFERS_FMT: &str =
-    "#{q:buffer_name} #{q:buffer_size} #{q:buffer_created}";
+const LIST_BUFFERS_FMT: &str = "#{q:buffer_name} #{q:buffer_size} #{q:buffer_created}";
 
 impl ListBuffers {
     pub fn new() -> Self {
@@ -1301,4 +1300,3 @@ impl Command for HasSession {
         Ok(())
     }
 }
-

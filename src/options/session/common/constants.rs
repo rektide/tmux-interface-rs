@@ -1,5 +1,6 @@
 use crate::{
-    Action, Activity, DestroyUnattached, DetachOnDestroy, Status, StatusJustify, StatusKeys, StatusPosition, Switch,
+    Action, Activity, DestroyUnattached, DetachOnDestroy, Status, StatusJustify, StatusKeys,
+    StatusPosition, Switch,
 };
 
 //activity-action [any | none | current | other]
@@ -257,7 +258,6 @@ pub const VISUAL_SILENCE: &str = "visual-silence";
 #[cfg(feature = "tmux_1_6")]
 pub const WORD_SEPARATORS: &str = "word-separators";
 
-
 /// tmux ^2.6:
 /// ```text
 /// activity-action other
@@ -340,7 +340,7 @@ pub const DEFAULT_TERMINAL_DEFAULT: &str = "screen";
 /// ```text
 /// destroy-unattached [on | off | keep-last | keep-group]
 /// ```
-/// 
+///
 /// tmux ^1.5:
 /// ```text
 /// destroy-unattached off
@@ -703,7 +703,7 @@ pub const STATUS_KEYS_DEFAULT: StatusKeys = StatusKeys::Emacs;
 /// ```text
 /// status-left "[#{session_name}] "
 /// ```
-/// 
+///
 /// tmux ^1.0 v3.2:
 /// ```text
 /// status-left "[#S] "
@@ -805,18 +805,16 @@ pub const STATUS_RIGHT_STYLE_DEFAULT: &str = "default";
 #[cfg(feature = "tmux_1_9")]
 pub const STATUS_STYLE_DEFAULT: &str = "bg=green,fg=black";
 
-
 /// tmux ^1.0 v2.2:
 /// ```text
-/// status-utf8 off 
+/// status-utf8 off
 /// ```
 #[cfg(all(feature = "tmux_1_0", not(feature = "tmux_2_2")))]
 pub const STATUS_UTF8_DEFAULT: Switch = Switch::Off;
 
-
 /// tmux ^1.0 v2.0:
 /// ```text
-/// terminal-overrides "*256col*:colors=256,xterm*:XT:Ms=\\E]52;%p1%s;%p2%s\\007:Cs=\\E]12;%p1%s\\007:Cr=\\E]112\\007:Ss=\\E[%p1%d q:Se=\\E[2 q,screen*:XT" 
+/// terminal-overrides "*256col*:colors=256,xterm*:XT:Ms=\\E]52;%p1%s;%p2%s\\007:Cs=\\E]12;%p1%s\\007:Cr=\\E]112\\007:Ss=\\E[%p1%d q:Se=\\E[2 q,screen*:XT"
 /// ```
 #[cfg(all(feature = "tmux_1_5", not(feature = "tmux_1_9")))]
 pub const TERMINAL_OVERRIDES_DEFAULT: &str = "*88col*:colors=88,*256col*:colors=256xterm*:XT:Ms=\\E]52;%p1%s;%p2%s\\007:Cc=\\E]12;%p1%s\\007:Cr=\\E]112\\007:Cs=\\E[%p1%d q:Csr=\\E[2 q";
@@ -838,14 +836,14 @@ pub const TERMINAL_OVERRIDES_DEFAULT: &str = "xterm*:XT:Ms=\\E]52;%p1%s;%p2%s\\0
 /// ```
 #[cfg(feature = "tmux_1_0")]
 pub const UPDATE_ENVIRONMENT_DEFAULT: [&str; 8] = [
-        "DISPLAY",
-        "KRB5CCNAME",
-        "SSH_ASKPASS",
-        "SSH_AUTH_SOCK",
-        "SSH_AGENT_PID",
-        "SSH_CONNECTION",
-        "WINDOWID",
-        "XAUTHORITY",
+    "DISPLAY",
+    "KRB5CCNAME",
+    "SSH_ASKPASS",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "SSH_CONNECTION",
+    "WINDOWID",
+    "XAUTHORITY",
 ];
 
 /// tmux ^2.6 v3.0:

@@ -37,4 +37,3 @@ impl fmt::Display for PopupBorderLinesType {
         write!(f, "{}", s)
     }
 }
-

@@ -53,9 +53,7 @@ impl Parser {
     }
 
     /// Retrieve the reply of a finished block (if any). The sink is consumed.
-    pub fn take_reply(
-        &mut self,
-    ) -> Option<Result<Box<dyn std::any::Any + Send>, Error>> {
+    pub fn take_reply(&mut self) -> Option<Result<Box<dyn std::any::Any + Send>, Error>> {
         let reply = self.inflight.as_mut()?.take_reply();
         if reply.is_some() {
             self.inflight = None;
@@ -83,9 +81,7 @@ impl Parser {
         }
         #[cfg(feature = "tmux_1_8")]
         if line.starts_with(NOTIFICATION_EXIT) {
-            let reason = line
-                .split_once(' ')
-                .map(|(_, rest)| rest.to_string());
+            let reason = line.split_once(' ').map(|(_, rest)| rest.to_string());
             return PumpStatus::Exit(reason);
         }
 
@@ -192,9 +188,10 @@ fn parse_notification(line: &str) -> Option<(Notification, NotificationSet)> {
             NotificationSet::SESSION_RENAMED,
         )),
         #[cfg(feature = "tmux_1_8")]
-        NOTIFICATION_SESSIONS_CHANGED => {
-            Some((Notification::SessionsChanged, NotificationSet::SESSIONS_CHANGED))
-        }
+        NOTIFICATION_SESSIONS_CHANGED => Some((
+            Notification::SessionsChanged,
+            NotificationSet::SESSIONS_CHANGED,
+        )),
         #[cfg(feature = "tmux_2_5")]
         NOTIFICATION_SESSION_WINDOW_CHANGED => {
             let mut p = rest.split(' ');

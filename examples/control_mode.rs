@@ -33,7 +33,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 1. Create a detached session on a private socket.
     let created = StdCommand::new("tmux")
-        .args(["-L", &sock, "new-session", "-d", "-s", &session, "sleep", "60"])
+        .args([
+            "-L",
+            &sock,
+            "new-session",
+            "-d",
+            "-s",
+            &session,
+            "sleep",
+            "60",
+        ])
         .status()?;
     if !created.success() {
         return Err("failed to create detached tmux session".into());
@@ -71,8 +80,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 5. Drop tears the tmux client down (kill + wait). Then clean the server.
     drop(cs);
-    let _ = StdCommand::new("tmux").args(["-L", &sock, "kill-server"]).status();
+    let _ = StdCommand::new("tmux")
+        .args(["-L", &sock, "kill-server"])
+        .status();
 
-    println!("\n(ok) saw {} session(s), {} pane(s)", sessions.len(), panes.len());
+    println!(
+        "\n(ok) saw {} session(s), {} pane(s)",
+        sessions.len(),
+        panes.len()
+    );
     Ok(())
 }
