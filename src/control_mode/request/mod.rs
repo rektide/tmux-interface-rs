@@ -17,6 +17,8 @@ pub(crate) use cell::{
 pub(crate) use command_store::{CommandEnvelope, CommandStore, CommandStoreError};
 pub(crate) use identity::RequestId;
 pub(crate) use registry::{RegistryError, RequestRegistry};
+#[cfg(test)]
+pub(crate) use route::RawRoute;
 #[allow(unused_imports)]
 pub(crate) use route::{CellRoute, CollectReply, CollectRoute, RequestRoute, RouteFeedback};
 #[cfg(test)]

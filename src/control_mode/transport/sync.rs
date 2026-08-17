@@ -369,12 +369,23 @@ fn reader_main<R: Read>(
 }
 
 fn send_reader_event(
-    mut event: ReaderEvent,
+    event: ReaderEvent,
     sender: &SyncSender<ReaderEvent>,
     stop: &AtomicBool,
     driver_wake: &ThreadWake,
 ) -> bool {
+    send_reader_event_with(event, sender, stop, driver_wake, || {})
+}
+
+fn send_reader_event_with(
+    mut event: ReaderEvent,
+    sender: &SyncSender<ReaderEvent>,
+    stop: &AtomicBool,
+    driver_wake: &ThreadWake,
+    mut after_full: impl FnMut(),
+) -> bool {
     loop {
+        let snapshot = driver_wake.snapshot();
         match sender.try_send(event) {
             Ok(()) => {
                 driver_wake.advance();
@@ -382,7 +393,7 @@ fn send_reader_event(
             }
             Err(TrySendError::Full(returned)) => {
                 event = returned;
-                let snapshot = driver_wake.snapshot();
+                after_full();
                 driver_wake.wait_unchanged(snapshot, stop);
             }
             Err(TrySendError::Disconnected(_)) => return false,
@@ -507,13 +518,105 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::control_mode::protocol::{ProtocolLimits, TerminalRecord};
-    use crate::control_mode::request::{RequestRuntimeLimits, RouteFeedback};
+    use crate::control_mode::protocol::{CompletionKind, ProtocolLimits, TerminalRecord};
+    use crate::control_mode::request::{
+        MailboxLimits, RawRoute, RequestProducer, RequestRuntimeLimits, RouteFeedback,
+    };
     use crate::control_mode::transport::outbound::OutboundLimits;
 
     struct RecordingRoute {
         bodies: Arc<Mutex<Vec<String>>>,
         terminals: Arc<(Mutex<usize>, Condvar)>,
+    }
+
+    struct IndexedRoute {
+        index: usize,
+        terminals: Arc<(Mutex<Vec<usize>>, Condvar)>,
+    }
+
+    struct TerminalRoute(Arc<(Mutex<Vec<TerminalRecord>>, Condvar)>);
+
+    impl RequestRoute for TerminalRoute {
+        fn on_body(&mut self, _: TrackedLine) -> RouteFeedback {
+            RouteFeedback::Accepted
+        }
+
+        fn on_terminal(&mut self, terminal: TerminalRecord) {
+            let (terminals, changed) = &*self.0;
+            terminals.lock().unwrap().push(terminal);
+            changed.notify_all();
+        }
+    }
+
+    fn wait_terminal_record(
+        terminals: &Arc<(Mutex<Vec<TerminalRecord>>, Condvar)>,
+    ) -> TerminalRecord {
+        let (terminals, changed) = &**terminals;
+        let terminals = terminals.lock().unwrap();
+        let (terminals, timeout) = changed
+            .wait_timeout_while(terminals, Duration::from_secs(2), |terminals| {
+                terminals.is_empty()
+            })
+            .unwrap();
+        assert!(!timeout.timed_out(), "request did not complete");
+        terminals[0]
+    }
+
+    impl RequestRoute for IndexedRoute {
+        fn on_body(&mut self, _: TrackedLine) -> RouteFeedback {
+            RouteFeedback::Accepted
+        }
+
+        fn on_terminal(&mut self, _: TerminalRecord) {
+            let (terminals, changed) = &*self.terminals;
+            terminals.lock().unwrap().push(self.index);
+            changed.notify_all();
+        }
+    }
+
+    struct GatedRoute {
+        body: Arc<(Mutex<(bool, bool)>, Condvar)>,
+        terminal: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    }
+
+    impl RequestRoute for GatedRoute {
+        fn on_body(&mut self, _: TrackedLine) -> RouteFeedback {
+            wait_route_gate(&self.body);
+            RouteFeedback::Accepted
+        }
+
+        fn on_terminal(&mut self, _: TerminalRecord) {
+            wait_route_gate(&self.terminal);
+        }
+    }
+
+    fn wait_route_gate(gate: &Arc<(Mutex<(bool, bool)>, Condvar)>) {
+        let (state, changed) = &**gate;
+        let mut state = state.lock().unwrap();
+        state.0 = true;
+        changed.notify_all();
+        let (state, timeout) = changed
+            .wait_timeout_while(state, Duration::from_secs(2), |state| !state.1)
+            .unwrap();
+        assert!(
+            !timeout.timed_out() && state.1,
+            "route gate was not released"
+        );
+    }
+
+    fn wait_gate_entered(gate: &Arc<(Mutex<(bool, bool)>, Condvar)>) {
+        let (state, changed) = &**gate;
+        let state = state.lock().unwrap();
+        let (state, timeout) = changed
+            .wait_timeout_while(state, Duration::from_secs(2), |state| !state.0)
+            .unwrap();
+        assert!(!timeout.timed_out() && state.0);
+    }
+
+    fn release_gate(gate: &Arc<(Mutex<(bool, bool)>, Condvar)>) {
+        let (state, changed) = &**gate;
+        state.lock().unwrap().1 = true;
+        changed.notify_all();
     }
 
     impl RequestRoute for RecordingRoute {
@@ -526,6 +629,180 @@ mod tests {
             let (count, changed) = &*self.terminals;
             *count.lock().unwrap() += 1;
             changed.notify_all();
+        }
+    }
+
+    #[derive(Default)]
+    struct InputState {
+        chunks: VecDeque<Vec<u8>>,
+        offset: usize,
+        reads: usize,
+        closed: bool,
+    }
+
+    #[derive(Clone)]
+    struct InputControl(Arc<(Mutex<InputState>, Condvar)>);
+
+    struct ControlledReader(InputControl);
+
+    impl InputControl {
+        fn new() -> (ControlledReader, Self) {
+            let control = Self(Arc::new((
+                Mutex::new(InputState::default()),
+                Condvar::new(),
+            )));
+            (ControlledReader(control.clone()), control)
+        }
+
+        fn push(&self, bytes: impl Into<Vec<u8>>) {
+            let (state, changed) = &*self.0;
+            state.lock().unwrap().chunks.push_back(bytes.into());
+            changed.notify_all();
+        }
+
+        fn close(&self) {
+            let (state, changed) = &*self.0;
+            state.lock().unwrap().closed = true;
+            changed.notify_all();
+        }
+
+        fn wait_reads(&self, expected: usize) {
+            let (state, changed) = &*self.0;
+            let state = state.lock().unwrap();
+            let (state, timeout) = changed
+                .wait_timeout_while(state, Duration::from_secs(2), |state| {
+                    state.reads < expected
+                })
+                .unwrap();
+            assert!(
+                !timeout.timed_out(),
+                "reader did not reach {} reads",
+                expected
+            );
+            assert!(state.reads >= expected);
+        }
+    }
+
+    impl Read for ControlledReader {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let control = &self.0;
+            let (state, changed) = &*control.0;
+            let mut state = state.lock().unwrap();
+            while state.chunks.is_empty() && !state.closed {
+                state = changed.wait(state).unwrap();
+            }
+            if state.chunks.is_empty() {
+                return Ok(0);
+            }
+            let available = state.chunks.front().unwrap().len() - state.offset;
+            let copied = available.min(output.len());
+            output[..copied].copy_from_slice(
+                &state.chunks.front().unwrap()[state.offset..state.offset + copied],
+            );
+            state.offset += copied;
+            if state.offset == state.chunks.front().unwrap().len() {
+                state.chunks.pop_front();
+                state.offset = 0;
+            }
+            state.reads += 1;
+            changed.notify_all();
+            Ok(copied)
+        }
+    }
+
+    #[derive(Default)]
+    struct WriterState {
+        entered: bool,
+        released: bool,
+        calls: usize,
+        largest_batch: usize,
+        output: Vec<u8>,
+    }
+
+    #[derive(Clone)]
+    struct WriterControl(Arc<(Mutex<WriterState>, Condvar)>);
+
+    struct GatedWriter(WriterControl);
+
+    impl WriterControl {
+        fn new() -> (GatedWriter, Self) {
+            let control = Self(Arc::new((
+                Mutex::new(WriterState::default()),
+                Condvar::new(),
+            )));
+            (GatedWriter(control.clone()), control)
+        }
+
+        fn wait_entered(&self) {
+            let (state, changed) = &*self.0;
+            let state = state.lock().unwrap();
+            let (state, timeout) = changed
+                .wait_timeout_while(state, Duration::from_secs(2), |state| !state.entered)
+                .unwrap();
+            assert!(!timeout.timed_out() && state.entered);
+        }
+
+        fn release(&self) {
+            let (state, changed) = &*self.0;
+            state.lock().unwrap().released = true;
+            changed.notify_all();
+        }
+
+        fn wait_output_len(&self, expected: usize) -> Vec<u8> {
+            let (state, changed) = &*self.0;
+            let state = state.lock().unwrap();
+            let (state, timeout) = changed
+                .wait_timeout_while(state, Duration::from_secs(2), |state| {
+                    state.output.len() < expected
+                })
+                .unwrap();
+            assert!(
+                !timeout.timed_out(),
+                "writer did not reach {} bytes",
+                expected
+            );
+            state.output.clone()
+        }
+
+        fn observed_batches(&self) -> (usize, usize) {
+            let state = self.0 .0.lock().unwrap();
+            (state.calls, state.largest_batch)
+        }
+    }
+
+    impl Write for GatedWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.write_vectored(&[io::IoSlice::new(bytes)])
+        }
+
+        fn write_vectored(&mut self, buffers: &[io::IoSlice<'_>]) -> io::Result<usize> {
+            let control = &self.0;
+            let (state, changed) = &*control.0;
+            let mut state = state.lock().unwrap();
+            state.entered = true;
+            state.calls += 1;
+            state.largest_batch = state.largest_batch.max(buffers.len());
+            changed.notify_all();
+            let (next, timeout) = changed
+                .wait_timeout_while(state, Duration::from_secs(2), |state| !state.released)
+                .unwrap();
+            state = next;
+            if timeout.timed_out() {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "test writer gate was not released",
+                ));
+            }
+            let written = buffers.iter().map(|buffer| buffer.len()).sum();
+            for buffer in buffers {
+                state.output.extend_from_slice(buffer);
+            }
+            changed.notify_all();
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
         }
     }
 
@@ -570,6 +847,50 @@ mod tests {
     }
 
     #[test]
+    fn reader_send_observes_dequeue_between_full_and_wait() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender.send(ReaderEvent::Eof).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = ThreadWake::new();
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let (completed, completion) = mpsc::sync_channel(1);
+
+        let thread = thread::spawn({
+            let stop = Arc::clone(&stop);
+            let wake = Arc::clone(&wake);
+            let gate = Arc::clone(&gate);
+            move || {
+                let sent = send_reader_event_with(ReaderEvent::Eof, &sender, &stop, &wake, || {
+                    let (state, changed) = &*gate;
+                    let mut state = state.lock().unwrap();
+                    state.0 = true;
+                    changed.notify_all();
+                    while !state.1 {
+                        state = changed.wait(state).unwrap();
+                    }
+                });
+                completed.send(sent).unwrap();
+            }
+        });
+
+        let (state, changed) = &*gate;
+        let state = state.lock().unwrap();
+        let (mut state, timeout) = changed
+            .wait_timeout_while(state, Duration::from_secs(2), |state| !state.0)
+            .unwrap();
+        assert!(!timeout.timed_out());
+        assert!(matches!(receiver.recv().unwrap(), ReaderEvent::Eof));
+        wake.advance();
+        state.1 = true;
+        changed.notify_all();
+        drop(state);
+
+        assert_eq!(completion.recv_timeout(Duration::from_secs(2)), Ok(true));
+        assert!(matches!(receiver.recv().unwrap(), ReaderEvent::Eof));
+        thread.join().unwrap();
+    }
+
+    #[test]
     fn startup_route_is_installed_before_reader_publication() {
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let terminals = Arc::new((Mutex::new(0), Condvar::new()));
@@ -584,6 +905,295 @@ mod tests {
 
         wait_terminal(&terminals);
         assert_eq!(&*bodies.lock().unwrap(), &["startup"]);
+        transport.shutdown().unwrap();
+    }
+
+    #[test]
+    fn gated_writer_bounds_wire_ownership_and_preserves_fifo_progress() {
+        let (input, input_control) = InputControl::new();
+        let (writer, writer_control) = WriterControl::new();
+        let mut configured = limits();
+        configured.reader_events = 16;
+        configured.api_ingress = 16;
+        configured.driver.requests.protocol.max_accepted = 16;
+        configured.driver.requests.protocol.max_wire = 8;
+        configured.driver.requests.max_command_bytes = 512;
+        configured.driver.outbound.max_items = 8;
+        configured.driver.outbound.max_bytes = 512;
+        configured.write_batch = 8;
+        let mut transport = SyncTransport::spawn(input, writer, configured, None, {
+            let input_control = input_control.clone();
+            move || input_control.close()
+        })
+        .unwrap();
+        let terminals = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+        let (result_sender, result_receiver) = mpsc::channel();
+
+        for index in 0..12 {
+            let ingress = transport.ingress();
+            let result_sender = result_sender.clone();
+            let terminals = Arc::clone(&terminals);
+            thread::spawn(move || {
+                let result = ingress.admit(
+                    Bytes::from(format!("c{index:02}\n")),
+                    Box::new(IndexedRoute { index, terminals }),
+                );
+                result_sender.send((index, result)).unwrap();
+            });
+        }
+        drop(result_sender);
+
+        let mut admitted = Vec::new();
+        for _ in 0..12 {
+            let (index, result) = result_receiver
+                .recv_timeout(Duration::from_secs(2))
+                .expect("API admission stalled behind the gated writer");
+            admitted.push((index, result.unwrap()));
+        }
+        writer_control.wait_entered();
+        let (calls, largest_batch) = writer_control.observed_batches();
+        assert_eq!(calls, 1);
+        assert!((1..=configured.driver.requests.protocol.max_wire).contains(&largest_batch));
+
+        admitted.sort_by_key(|(_, request)| request.id().slot());
+        let expected_output: Vec<u8> = admitted
+            .iter()
+            .flat_map(|(index, _)| format!("c{index:02}\n").into_bytes())
+            .collect();
+        writer_control.release();
+        let mut responses = String::new();
+        assert_eq!(
+            writer_control.wait_output_len(8 * 4),
+            expected_output[..8 * 4]
+        );
+        for number in 1..=8 {
+            responses.push_str(&format!(
+                "%begin {number} {number} 0\n%end {number} {number} 0\n"
+            ));
+        }
+        input_control.push(responses.into_bytes());
+        assert_eq!(
+            writer_control.wait_output_len(expected_output.len()),
+            expected_output
+        );
+        let mut responses = String::new();
+        for number in 9..=12 {
+            responses.push_str(&format!(
+                "%begin {number} {number} 0\n%end {number} {number} 0\n"
+            ));
+        }
+        input_control.push(responses.into_bytes());
+        let (completed, changed) = &*terminals;
+        let completed = completed.lock().unwrap();
+        let (completed, timeout) = changed
+            .wait_timeout_while(completed, Duration::from_secs(2), |completed| {
+                completed.len() < 12
+            })
+            .unwrap();
+        assert!(!timeout.timed_out(), "FIFO responses did not complete");
+        assert_eq!(
+            *completed,
+            admitted.iter().map(|(index, _)| *index).collect::<Vec<_>>()
+        );
+        drop(completed);
+        drop(admitted);
+        transport.shutdown().unwrap();
+    }
+
+    #[test]
+    fn sustained_api_ingress_does_not_starve_reader_responses() {
+        let (input, input_control) = InputControl::new();
+        let body_gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let terminal_gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let mut configured = limits();
+        configured.reader_events = 8;
+        configured.api_ingress = 8;
+        configured.reader_events_per_turn = 1;
+        configured.api_requests_per_turn = 1;
+        configured.driver.requests.protocol.max_accepted = 8;
+        configured.driver.requests.protocol.max_wire = 8;
+        configured.driver.requests.max_command_bytes = 256;
+        configured.driver.outbound.max_items = 8;
+        configured.driver.outbound.max_bytes = 256;
+        let mut transport = SyncTransport::spawn(
+            input,
+            Vec::new(),
+            configured,
+            Some(Box::new(GatedRoute {
+                body: Arc::clone(&body_gate),
+                terminal: Arc::clone(&terminal_gate),
+            })),
+            {
+                let input_control = input_control.clone();
+                move || input_control.close()
+            },
+        )
+        .unwrap();
+
+        input_control.push(b"%begin 1 1 0\nbody\n%end 1 1 0\n".to_vec());
+        wait_gate_entered(&body_gate);
+        let ingress = transport.ingress();
+        let mut responses = Vec::new();
+        for _ in 0..6 {
+            let (response, receiver) = mpsc::sync_channel(1);
+            ingress
+                .sender
+                .try_send(ApiRequest {
+                    wire: Bytes::from_static(b"cmd\n"),
+                    route: Box::new(RecordingRoute {
+                        bodies: Arc::new(Mutex::new(Vec::new())),
+                        terminals: Arc::new((Mutex::new(0), Condvar::new())),
+                    }),
+                    response,
+                })
+                .unwrap();
+            responses.push(receiver);
+        }
+        ingress.wake.advance();
+
+        release_gate(&body_gate);
+        wait_gate_entered(&terminal_gate);
+        let mut submitted = vec![responses[0]
+            .try_recv()
+            .expect("one API request should run after the body turn")
+            .unwrap()];
+        for response in responses.iter().skip(1) {
+            assert!(matches!(response.try_recv(), Err(TryRecvError::Empty)));
+        }
+
+        release_gate(&terminal_gate);
+        for response in responses.iter().skip(1) {
+            submitted.push(
+                response
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("queued API request was not admitted")
+                    .unwrap(),
+            );
+        }
+        drop(submitted);
+        transport.shutdown().unwrap();
+    }
+
+    #[test]
+    fn waiting_and_dispatched_cancellation_wake_an_idle_driver() {
+        let (input, input_control) = InputControl::new();
+        let (writer, writer_control) = WriterControl::new();
+        let mut configured = limits();
+        configured.driver.requests.protocol.max_accepted = 2;
+        configured.driver.requests.protocol.max_wire = 1;
+        configured.driver.outbound.max_items = 1;
+        configured.write_batch = 1;
+        let mut transport = SyncTransport::spawn(input, writer, configured, None, {
+            let input_control = input_control.clone();
+            move || input_control.close()
+        })
+        .unwrap();
+        let dispatched_terminals = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+        let waiting_terminals = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+
+        let dispatched = transport
+            .ingress()
+            .admit(
+                Bytes::from_static(b"first\n"),
+                Box::new(TerminalRoute(Arc::clone(&dispatched_terminals))),
+            )
+            .unwrap();
+        writer_control.wait_entered();
+        let waiting = transport
+            .ingress()
+            .admit(
+                Bytes::from_static(b"second\n"),
+                Box::new(TerminalRoute(Arc::clone(&waiting_terminals))),
+            )
+            .unwrap();
+        let (_, waiting_cancel) = waiting.into_parts();
+        waiting_cancel.cancel();
+        assert_eq!(
+            wait_terminal_record(&waiting_terminals).kind,
+            CompletionKind::Cancelled
+        );
+
+        let (_, dispatched_cancel) = dispatched.into_parts();
+        dispatched_cancel.cancel();
+        let replacement_terminals = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+        let replacement = transport
+            .ingress()
+            .admit(
+                Bytes::from_static(b"replacement\n"),
+                Box::new(TerminalRoute(Arc::clone(&replacement_terminals))),
+            )
+            .expect("dispatched cancellation should release accepted capacity");
+        let (_, replacement_cancel) = replacement.into_parts();
+        replacement_cancel.cancel();
+        assert_eq!(
+            wait_terminal_record(&replacement_terminals).kind,
+            CompletionKind::Cancelled
+        );
+
+        writer_control.release();
+        transport.shutdown().unwrap();
+    }
+
+    #[test]
+    fn raw_startup_route_release_resumes_chunk_budget_backpressure() {
+        let (input, input_control) = InputControl::new();
+        let (writer, writer_control) = WriterControl::new();
+        writer_control.release();
+        let (producer, claim, receipt) = RequestProducer::new(MailboxLimits {
+            max_items: 1,
+            max_bytes: 64,
+        });
+        let receiver = claim.into_sync().unwrap();
+        let mut configured = limits();
+        configured.reader = ReaderLimits {
+            initial_capacity: 64,
+            read_chunk_capacity: 64,
+            max_line_bytes: 63,
+            max_retained_bytes: 64,
+            max_buffered_bytes: 64,
+        };
+        let mut transport = SyncTransport::spawn(
+            input,
+            writer,
+            configured,
+            Some(Box::new(RawRoute::new(producer))),
+            {
+                let input_control = input_control.clone();
+                move || input_control.close()
+            },
+        )
+        .unwrap();
+
+        input_control.push(b"%begin 1 1 0\nheld\n%end 1 1 0\n".to_vec());
+        let (terminal_sender, terminal_receiver) = mpsc::sync_channel(1);
+        thread::spawn(move || terminal_sender.send(receipt.recv()).unwrap());
+        assert_eq!(
+            terminal_receiver
+                .recv_timeout(Duration::from_secs(2))
+                .expect("startup response did not complete")
+                .kind,
+            CompletionKind::End
+        );
+        let retained = receiver.recv().unwrap();
+        assert_eq!(retained.as_str(), "held");
+
+        let terminals = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+        let request = transport
+            .ingress()
+            .admit(
+                Bytes::from_static(b"cmd\n"),
+                Box::new(TerminalRoute(Arc::clone(&terminals))),
+            )
+            .unwrap();
+        assert_eq!(writer_control.wait_output_len(4), b"cmd\n");
+        input_control.push(b"%begin 2 2 0\nnext\n%end 2 2 0\n".to_vec());
+        input_control.wait_reads(2);
+        let (terminal_records, _) = &*terminals;
+        assert!(terminal_records.lock().unwrap().is_empty());
+
+        drop(retained);
+        assert_eq!(wait_terminal_record(&terminals).kind, CompletionKind::End);
+        drop(request);
         transport.shutdown().unwrap();
     }
 
