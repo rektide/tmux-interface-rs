@@ -44,6 +44,10 @@ pub(crate) enum SyncSpawnError {
     Limits(SyncLimitsError),
     Input(InputError),
     Driver(DriverError),
+    Thread {
+        name: &'static str,
+        source: io::Error,
+    },
 }
 
 #[derive(Debug)]
@@ -71,9 +75,131 @@ struct ErrorSlot {
     error: Option<SyncTransportError>,
 }
 
+type Interrupt = Box<dyn FnOnce() + Send>;
+
+#[derive(Clone)]
+struct SyncInterrupts {
+    reader: Arc<Mutex<Option<Interrupt>>>,
+    writer: Arc<Mutex<Option<Interrupt>>>,
+}
+
+impl SyncInterrupts {
+    fn new(reader: Interrupt, writer: Interrupt) -> Self {
+        Self {
+            reader: Arc::new(Mutex::new(Some(reader))),
+            writer: Arc::new(Mutex::new(Some(writer))),
+        }
+    }
+
+    fn interrupt(&self) {
+        Self::invoke(&self.reader);
+        Self::invoke(&self.writer);
+    }
+
+    fn invoke(slot: &Mutex<Option<Interrupt>>) {
+        let interrupt = slot.lock().unwrap().take();
+        if let Some(interrupt) = interrupt {
+            interrupt();
+        }
+    }
+}
+
+trait SyncThreadSpawner {
+    fn spawn(
+        &mut self,
+        name: &'static str,
+        task: Box<dyn FnOnce() + Send>,
+    ) -> io::Result<JoinHandle<()>>;
+}
+
+struct SystemThreadSpawner;
+
+type ThreadHandles = (
+    Option<JoinHandle<()>>,
+    Option<JoinHandle<()>>,
+    Option<JoinHandle<()>>,
+);
+
+impl SyncThreadSpawner for SystemThreadSpawner {
+    fn spawn(
+        &mut self,
+        name: &'static str,
+        task: Box<dyn FnOnce() + Send>,
+    ) -> io::Result<JoinHandle<()>> {
+        thread::Builder::new().name(name.into()).spawn(task)
+    }
+}
+
+struct SyncStartup {
+    stop: Arc<AtomicBool>,
+    driver_wake: Arc<ThreadWake>,
+    reader_wake: Arc<ThreadWake>,
+    interrupts: SyncInterrupts,
+    reader: Option<JoinHandle<()>>,
+    driver: Option<JoinHandle<()>>,
+    writer: Option<JoinHandle<()>>,
+    armed: bool,
+}
+
+impl SyncStartup {
+    fn new(
+        stop: Arc<AtomicBool>,
+        driver_wake: Arc<ThreadWake>,
+        reader_wake: Arc<ThreadWake>,
+        interrupts: SyncInterrupts,
+    ) -> Self {
+        Self {
+            stop,
+            driver_wake,
+            reader_wake,
+            interrupts,
+            reader: None,
+            driver: None,
+            writer: None,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) -> ThreadHandles {
+        self.armed = false;
+        (self.reader.take(), self.driver.take(), self.writer.take())
+    }
+
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.interrupts.interrupt();
+        self.reader_wake.advance();
+        self.driver_wake.advance();
+        Self::join(self.reader.take());
+        Self::join(self.driver.take());
+        Self::join(self.writer.take());
+    }
+
+    fn join(handle: Option<JoinHandle<()>>) {
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for SyncStartup {
+    fn drop(&mut self) {
+        if self.armed {
+            self.stop_and_join();
+        }
+    }
+}
+
 struct ThreadWake {
     epoch: Mutex<u64>,
     changed: Condvar,
+}
+
+struct DriverLifecycle {
+    stop: Arc<AtomicBool>,
+    wake: Arc<ThreadWake>,
+    reader_wake: Arc<ThreadWake>,
+    interrupts: SyncInterrupts,
 }
 
 impl ThreadWake {
@@ -160,7 +286,7 @@ pub(crate) struct SyncTransport {
     stop: Arc<AtomicBool>,
     driver_wake: Arc<ThreadWake>,
     reader_wake: Arc<ThreadWake>,
-    interrupt: Option<Box<dyn FnOnce() + Send>>,
+    interrupts: SyncInterrupts,
     reader: Option<JoinHandle<()>>,
     driver: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
@@ -169,17 +295,45 @@ pub(crate) struct SyncTransport {
 }
 
 impl SyncTransport {
-    pub(crate) fn spawn<R, W, I>(
+    pub(crate) fn spawn<R, W, RI, WI>(
         input: R,
         output: W,
         limits: SyncTransportLimits,
         startup_route: Option<Box<dyn RequestRoute>>,
-        interrupt: I,
+        reader_interrupt: RI,
+        writer_interrupt: WI,
     ) -> Result<Self, SyncSpawnError>
     where
         R: Read + Send + 'static,
         W: Write + Send + 'static,
-        I: FnOnce() + Send + 'static,
+        RI: FnOnce() + Send + 'static,
+        WI: FnOnce() + Send + 'static,
+    {
+        Self::spawn_with(
+            input,
+            output,
+            limits,
+            startup_route,
+            reader_interrupt,
+            writer_interrupt,
+            &mut SystemThreadSpawner,
+        )
+    }
+
+    fn spawn_with<R, W, RI, WI>(
+        input: R,
+        output: W,
+        limits: SyncTransportLimits,
+        startup_route: Option<Box<dyn RequestRoute>>,
+        reader_interrupt: RI,
+        writer_interrupt: WI,
+        spawner: &mut impl SyncThreadSpawner,
+    ) -> Result<Self, SyncSpawnError>
+    where
+        R: Read + Send + 'static,
+        W: Write + Send + 'static,
+        RI: FnOnce() + Send + 'static,
+        WI: FnOnce() + Send + 'static,
     {
         validate_limits(limits)?;
         let decoder = LineDecoder::new(limits.reader).map_err(SyncSpawnError::Input)?;
@@ -198,57 +352,94 @@ impl SyncTransport {
         let (reader_sender, reader_receiver) = mpsc::sync_channel(limits.reader_events);
         let (api_sender, api_receiver) = mpsc::sync_channel(limits.api_ingress);
         let error = Arc::new(Mutex::new(ErrorSlot::default()));
+        let interrupts =
+            SyncInterrupts::new(Box::new(reader_interrupt), Box::new(writer_interrupt));
+        let mut startup = SyncStartup::new(
+            Arc::clone(&stop),
+            Arc::clone(&driver_wake),
+            Arc::clone(&reader_wake),
+            interrupts.clone(),
+        );
 
-        let reader = thread::Builder::new()
-            .name("tmux-control-reader".into())
-            .spawn({
-                let stop = Arc::clone(&stop);
-                let driver_wake = Arc::clone(&driver_wake);
-                let reader_wake = Arc::clone(&reader_wake);
-                move || {
-                    reader_main(
-                        input,
-                        decoder,
-                        reader_sender,
-                        stop,
-                        driver_wake,
-                        reader_wake,
-                    )
-                }
-            })
-            .expect("control reader thread spawn failed");
-        let writer = thread::Builder::new()
-            .name("tmux-control-writer".into())
-            .spawn({
-                let driver_wake = Arc::clone(&driver_wake);
-                move || {
-                    writer_resources
-                        .writer(output)
-                        .with_batch_limit(limits.write_batch)
-                        .run(|_| driver_wake.advance());
-                    driver_wake.advance();
-                }
-            })
-            .expect("control writer thread spawn failed");
-        let driver = thread::Builder::new()
-            .name("tmux-control-driver".into())
-            .spawn({
-                let stop = Arc::clone(&stop);
-                let wake = Arc::clone(&driver_wake);
-                let error = Arc::clone(&error);
-                move || {
-                    driver_main(
-                        state,
-                        reader_receiver,
-                        api_receiver,
-                        limits,
-                        stop,
-                        wake,
-                        error,
-                    )
-                }
-            })
-            .expect("control driver thread spawn failed");
+        startup.writer = Some(
+            spawner
+                .spawn(
+                    "tmux-control-writer",
+                    Box::new({
+                        let driver_wake = Arc::clone(&driver_wake);
+                        move || {
+                            writer_resources
+                                .writer(output)
+                                .with_batch_limit(limits.write_batch)
+                                .run(|_| driver_wake.advance());
+                            driver_wake.advance();
+                        }
+                    }),
+                )
+                .map_err(|source| SyncSpawnError::Thread {
+                    name: "tmux-control-writer",
+                    source,
+                })?,
+        );
+        startup.driver = Some(
+            spawner
+                .spawn(
+                    "tmux-control-driver",
+                    Box::new({
+                        let stop = Arc::clone(&stop);
+                        let wake = Arc::clone(&driver_wake);
+                        let reader_wake = Arc::clone(&reader_wake);
+                        let interrupts = interrupts.clone();
+                        let error = Arc::clone(&error);
+                        move || {
+                            driver_main(
+                                state,
+                                reader_receiver,
+                                api_receiver,
+                                limits,
+                                DriverLifecycle {
+                                    stop,
+                                    wake,
+                                    reader_wake,
+                                    interrupts,
+                                },
+                                error,
+                            )
+                        }
+                    }),
+                )
+                .map_err(|source| SyncSpawnError::Thread {
+                    name: "tmux-control-driver",
+                    source,
+                })?,
+        );
+        startup.reader = Some(
+            spawner
+                .spawn(
+                    "tmux-control-reader",
+                    Box::new({
+                        let stop = Arc::clone(&stop);
+                        let driver_wake = Arc::clone(&driver_wake);
+                        let reader_wake = Arc::clone(&reader_wake);
+                        move || {
+                            reader_main(
+                                input,
+                                decoder,
+                                reader_sender,
+                                stop,
+                                driver_wake,
+                                reader_wake,
+                            )
+                        }
+                    }),
+                )
+                .map_err(|source| SyncSpawnError::Thread {
+                    name: "tmux-control-reader",
+                    source,
+                })?,
+        );
+
+        let (reader, driver, writer) = startup.disarm();
 
         Ok(Self {
             ingress: Some(SyncIngress {
@@ -258,10 +449,10 @@ impl SyncTransport {
             stop,
             driver_wake,
             reader_wake,
-            interrupt: Some(Box::new(interrupt)),
-            reader: Some(reader),
-            driver: Some(driver),
-            writer: Some(writer),
+            interrupts,
+            reader,
+            driver,
+            writer,
             error,
             shutdown: false,
         })
@@ -285,9 +476,9 @@ impl SyncTransport {
         self.shutdown = true;
         self.stop.store(true, Ordering::Release);
         self.ingress.take();
-        if let Some(interrupt) = self.interrupt.take() {
-            interrupt();
-        }
+        // The output interrupt must release an in-progress Write so its thread
+        // can join. Bytes already accepted by the OS cannot be withdrawn.
+        self.interrupts.interrupt();
         self.reader_wake.advance();
         self.driver_wake.advance();
 
@@ -409,10 +600,15 @@ fn driver_main(
     reader: Receiver<ReaderEvent>,
     api: Receiver<ApiRequest>,
     limits: SyncTransportLimits,
-    stop: Arc<AtomicBool>,
-    wake: Arc<ThreadWake>,
+    lifecycle: DriverLifecycle,
     error: Arc<Mutex<ErrorSlot>>,
 ) {
+    let DriverLifecycle {
+        stop,
+        wake,
+        reader_wake,
+        interrupts,
+    } = lifecycle;
     while !stop.load(Ordering::Acquire) && !state.is_closed() {
         let snapshot = wake.snapshot();
         let mut progress = false;
@@ -487,6 +683,10 @@ fn driver_main(
         }
     }
     state.close(CloseCause::DriverDropped);
+    stop.store(true, Ordering::Release);
+    interrupts.interrupt();
+    reader_wake.advance();
+    wake.advance();
 }
 
 fn retain_error(slot: &Mutex<ErrorSlot>, error: SyncTransportError) {
@@ -890,6 +1090,115 @@ mod tests {
         thread.join().unwrap();
     }
 
+    struct FailingSpawner {
+        fail_at: &'static str,
+        spawned: usize,
+        completed: Arc<AtomicUsize>,
+    }
+
+    impl SyncThreadSpawner for FailingSpawner {
+        fn spawn(
+            &mut self,
+            name: &'static str,
+            task: Box<dyn FnOnce() + Send>,
+        ) -> io::Result<JoinHandle<()>> {
+            if name == self.fail_at {
+                return Err(io::Error::other("scripted spawn failure"));
+            }
+            self.spawned += 1;
+            let completed = Arc::clone(&self.completed);
+            thread::Builder::new().name(name.into()).spawn(move || {
+                task();
+                completed.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }
+
+    struct DropReader(Arc<AtomicUsize>);
+
+    impl Read for DropReader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Drop for DropReader {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct DropWriter(Arc<AtomicUsize>);
+
+    impl Write for DropWriter {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for DropWriter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn spawn_failure_interrupts_joins_and_releases_every_started_stage() {
+        for fail_at in [
+            "tmux-control-writer",
+            "tmux-control-driver",
+            "tmux-control-reader",
+        ] {
+            let completed = Arc::new(AtomicUsize::new(0));
+            let reader_dropped = Arc::new(AtomicUsize::new(0));
+            let writer_dropped = Arc::new(AtomicUsize::new(0));
+            let reader_interrupted = Arc::new(AtomicUsize::new(0));
+            let writer_interrupted = Arc::new(AtomicUsize::new(0));
+            let mut spawner = FailingSpawner {
+                fail_at,
+                spawned: 0,
+                completed: Arc::clone(&completed),
+            };
+
+            let result = SyncTransport::spawn_with(
+                DropReader(Arc::clone(&reader_dropped)),
+                DropWriter(Arc::clone(&writer_dropped)),
+                limits(),
+                None,
+                {
+                    let interrupted = Arc::clone(&reader_interrupted);
+                    move || {
+                        interrupted.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+                {
+                    let interrupted = Arc::clone(&writer_interrupted);
+                    move || {
+                        interrupted.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+                &mut spawner,
+            );
+
+            match result {
+                Err(SyncSpawnError::Thread { name, source }) => {
+                    assert_eq!(name, fail_at);
+                    assert_eq!(source.kind(), ErrorKind::Other);
+                }
+                _ => panic!("expected scripted failure at {}", fail_at),
+            }
+            assert_eq!(completed.load(Ordering::SeqCst), spawner.spawned);
+            assert_eq!(reader_dropped.load(Ordering::SeqCst), 1);
+            assert_eq!(writer_dropped.load(Ordering::SeqCst), 1);
+            assert_eq!(reader_interrupted.load(Ordering::SeqCst), 1);
+            assert_eq!(writer_interrupted.load(Ordering::SeqCst), 1);
+        }
+    }
+
     #[test]
     fn startup_route_is_installed_before_reader_publication() {
         let bodies = Arc::new(Mutex::new(Vec::new()));
@@ -899,9 +1208,15 @@ mod tests {
             terminals: Arc::clone(&terminals),
         };
         let input = Cursor::new(b"%begin 1 1 0\nstartup\n%end 1 1 0\n".to_vec());
-        let mut transport =
-            SyncTransport::spawn(input, Vec::new(), limits(), Some(Box::new(route)), || {})
-                .unwrap();
+        let mut transport = SyncTransport::spawn(
+            input,
+            Vec::new(),
+            limits(),
+            Some(Box::new(route)),
+            || {},
+            || {},
+        )
+        .unwrap();
 
         wait_terminal(&terminals);
         assert_eq!(&*bodies.lock().unwrap(), &["startup"]);
@@ -921,10 +1236,17 @@ mod tests {
         configured.driver.outbound.max_items = 8;
         configured.driver.outbound.max_bytes = 512;
         configured.write_batch = 8;
-        let mut transport = SyncTransport::spawn(input, writer, configured, None, {
-            let input_control = input_control.clone();
-            move || input_control.close()
-        })
+        let mut transport = SyncTransport::spawn(
+            input,
+            writer,
+            configured,
+            None,
+            {
+                let input_control = input_control.clone();
+                move || input_control.close()
+            },
+            || {},
+        )
         .unwrap();
         let terminals = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
         let (result_sender, result_receiver) = mpsc::channel();
@@ -1027,6 +1349,7 @@ mod tests {
                 let input_control = input_control.clone();
                 move || input_control.close()
             },
+            || {},
         )
         .unwrap();
 
@@ -1083,10 +1406,17 @@ mod tests {
         configured.driver.requests.protocol.max_wire = 1;
         configured.driver.outbound.max_items = 1;
         configured.write_batch = 1;
-        let mut transport = SyncTransport::spawn(input, writer, configured, None, {
-            let input_control = input_control.clone();
-            move || input_control.close()
-        })
+        let mut transport = SyncTransport::spawn(
+            input,
+            writer,
+            configured,
+            None,
+            {
+                let input_control = input_control.clone();
+                move || input_control.close()
+            },
+            || {},
+        )
         .unwrap();
         let dispatched_terminals = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
         let waiting_terminals = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
@@ -1161,6 +1491,7 @@ mod tests {
                 let input_control = input_control.clone();
                 move || input_control.close()
             },
+            || {},
         )
         .unwrap();
 
@@ -1204,6 +1535,7 @@ mod tests {
             Vec::new(),
             limits(),
             None,
+            || {},
             || {},
         )
         .unwrap();
@@ -1258,12 +1590,100 @@ mod tests {
                     changed.notify_all();
                 }
             },
+            || {},
         )
         .unwrap();
 
         transport.shutdown().unwrap();
         transport.shutdown().unwrap();
         assert_eq!(interrupted.load(Ordering::SeqCst), 1);
+    }
+
+    #[derive(Default)]
+    struct BlockingWriterState {
+        entered: bool,
+        interrupted: bool,
+    }
+
+    struct BlockingWriter {
+        state: Arc<(Mutex<BlockingWriterState>, Condvar)>,
+    }
+
+    impl Write for BlockingWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            let (state, changed) = &*self.state;
+            let mut state = state.lock().unwrap();
+            state.entered = true;
+            changed.notify_all();
+            while !state.interrupted {
+                state = changed.wait(state).unwrap();
+            }
+            Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                "scripted output interruption",
+            ))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn shutdown_interrupts_and_joins_a_blocked_writer() {
+        let input_state = Arc::new((Mutex::new(false), Condvar::new()));
+        let writer_state = Arc::new((Mutex::new(BlockingWriterState::default()), Condvar::new()));
+        let output_interrupts = Arc::new(AtomicUsize::new(0));
+        let mut transport = SyncTransport::spawn(
+            BlockingReader {
+                state: Arc::clone(&input_state),
+            },
+            BlockingWriter {
+                state: Arc::clone(&writer_state),
+            },
+            limits(),
+            None,
+            {
+                let input_state = Arc::clone(&input_state);
+                move || {
+                    let (closed, changed) = &*input_state;
+                    *closed.lock().unwrap() = true;
+                    changed.notify_all();
+                }
+            },
+            {
+                let writer_state = Arc::clone(&writer_state);
+                let output_interrupts = Arc::clone(&output_interrupts);
+                move || {
+                    output_interrupts.fetch_add(1, Ordering::SeqCst);
+                    let (state, changed) = &*writer_state;
+                    state.lock().unwrap().interrupted = true;
+                    changed.notify_all();
+                }
+            },
+        )
+        .unwrap();
+        let terminals = Arc::new((Mutex::new(0), Condvar::new()));
+        let _submitted = transport
+            .ingress()
+            .admit(
+                Bytes::from_static(b"cmd\n"),
+                Box::new(RecordingRoute {
+                    bodies: Arc::new(Mutex::new(Vec::new())),
+                    terminals,
+                }),
+            )
+            .unwrap();
+        let (state, changed) = &*writer_state;
+        let state = state.lock().unwrap();
+        let (state, timeout) = changed
+            .wait_timeout_while(state, Duration::from_secs(2), |state| !state.entered)
+            .unwrap();
+        assert!(!timeout.timed_out(), "writer did not enter blocking write");
+        drop(state);
+
+        transport.shutdown().unwrap();
+        assert_eq!(output_interrupts.load(Ordering::SeqCst), 1);
     }
 
     struct FailWriter;
@@ -1284,6 +1704,8 @@ mod tests {
     #[test]
     fn writer_failure_is_retained_and_shutdown_joins() {
         let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let reader_interrupts = Arc::new(AtomicUsize::new(0));
+        let writer_interrupts = Arc::new(AtomicUsize::new(0));
         let mut transport = SyncTransport::spawn(
             BlockingReader {
                 state: Arc::clone(&state),
@@ -1293,10 +1715,18 @@ mod tests {
             None,
             {
                 let state = Arc::clone(&state);
+                let reader_interrupts = Arc::clone(&reader_interrupts);
                 move || {
+                    reader_interrupts.fetch_add(1, Ordering::SeqCst);
                     let (closed, changed) = &*state;
                     *closed.lock().unwrap() = true;
                     changed.notify_all();
+                }
+            },
+            {
+                let writer_interrupts = Arc::clone(&writer_interrupts);
+                move || {
+                    writer_interrupts.fetch_add(1, Ordering::SeqCst);
                 }
             },
         )
@@ -1325,5 +1755,7 @@ mod tests {
             thread::yield_now();
         }
         transport.shutdown().unwrap();
+        assert_eq!(reader_interrupts.load(Ordering::SeqCst), 1);
+        assert_eq!(writer_interrupts.load(Ordering::SeqCst), 1);
     }
 }
